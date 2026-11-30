@@ -141,6 +141,11 @@ class DigestConfig(BaseModel):
             return list(DEFAULT_COLUMNS)
         return value
 
+    @field_validator("exclude_versions", mode="after")
+    @classmethod
+    def _normalize_exclude_versions(cls, value: list[str]) -> list[str]:
+        return [cleaned for v in value if (cleaned := v.strip())]
+
 
 class MessageConfig(BaseModel):
     """Slack message layout templates (API data only — no external HTML reports)."""

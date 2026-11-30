@@ -222,6 +222,7 @@ def run_digest(
         if rows is not None:
             for target in resolved_targets:
                 target_rows = [r for r in rows if r.team == target.team and r.failure_count > 0]
+                target_rows = filter_rows(target_rows, cfg)
                 all_rows.extend(target_rows)
                 target_results.extend(
                     _target_results_for_rows(

@@ -31,12 +31,38 @@ def scope_tier(cfg: AppConfig) -> str:
     return scopes[0] if scopes else "gating"
 
 
-def filter_rows(rows: list[JobRow], cfg: AppConfig) -> list[JobRow]:
-    """Apply client-side exclude_job_patterns."""
-    if not cfg.digest.exclude_job_patterns:
-        return rows
+def _normalized_excluded_versions(cfg: AppConfig) -> set[str]:
+    return {v.strip() for v in cfg.digest.exclude_versions if v.strip()}
+
+
+def _is_excluded(
+    job_name: str,
+    version: str,
+    cfg: AppConfig,
+    *,
+    excluded_versions: set[str] | None = None,
+) -> bool:
+    """Return True if a job/build matches exclude_job_patterns or exclude_versions."""
     patterns = cfg.digest.exclude_job_patterns
-    return [r for r in rows if not any(pat in r.job_name for pat in patterns)]
+    if patterns and any(pat in job_name for pat in patterns):
+        return True
+    versions = (
+        _normalized_excluded_versions(cfg) if excluded_versions is None else excluded_versions
+    )
+    return bool(versions) and version.strip() in versions
+
+
+def filter_rows(rows: list[JobRow], cfg: AppConfig) -> list[JobRow]:
+    """Apply client-side exclude_job_patterns and exclude_versions."""
+    patterns = cfg.digest.exclude_job_patterns
+    excluded_versions = _normalized_excluded_versions(cfg)
+    if not patterns and not excluded_versions:
+        return rows
+    return [
+        r
+        for r in rows
+        if not _is_excluded(r.job_name, r.version, cfg, excluded_versions=excluded_versions)
+    ]
 
 
 def fetch_jenkins_builds(
@@ -74,7 +100,13 @@ def annotate_slack_with_misses(
     if not mc.attach_to_slack:
         return target_results
     tier = scope_tier(cfg)
-    unmapped_note = format_unmapped_teams_text([b.team_display for b in unmapped])
+    excluded_versions = _normalized_excluded_versions(cfg)
+    visible_unmapped = [
+        b
+        for b in unmapped
+        if not _is_excluded(b.job_name, b.version, cfg, excluded_versions=excluded_versions)
+    ]
+    unmapped_note = format_unmapped_teams_text([b.team_display for b in visible_unmapped])
     updated: list[TargetResult] = []
     unmapped_attached = False
     for tr in target_results:
@@ -82,8 +114,8 @@ def annotate_slack_with_misses(
             updated.append(tr)
             continue
         team_misses = builds_for_team(misses, tr.target.team)
-        # Filter excluded patterns before capping so max_miss_rows applies to
-        # rows that would actually be shown.
+        # Filter excluded patterns/versions before capping so max_miss_rows
+        # applies to rows that would actually be shown.
         miss_rows = filter_rows(
             [jenkins_build_to_job_row(b, tier=tier, rootcoz_missing=True) for b in team_misses],
             cfg,
@@ -174,7 +206,13 @@ def build_jenkins_fallback_targets(
     tier = scope_tier(cfg)
     all_rows: list[JobRow] = []
     results: list[TargetResult] = []
-    unmapped_note = format_unmapped_teams_text([b.team_display for b in unmapped_builds(builds)])
+    excluded_versions = _normalized_excluded_versions(cfg)
+    visible_unmapped = [
+        b
+        for b in unmapped_builds(builds)
+        if not _is_excluded(b.job_name, b.version, cfg, excluded_versions=excluded_versions)
+    ]
+    unmapped_note = format_unmapped_teams_text([b.team_display for b in visible_unmapped])
     for target in targets:
         team_builds = builds_for_team(builds, target.team)
         rows = [
@@ -210,6 +248,11 @@ def build_jenkins_fallback_targets(
                 if cfg.jenkins.miss_check.scopes
                 else "gating"
             )
+            excl_display = (
+                f" (excl. {', '.join(cfg.digest.exclude_versions)})"
+                if cfg.digest.exclude_versions
+                else ""
+            )
             text = _safe_format(
                 cfg.message.celebration_no_failures_template,
                 "celebration_no_failures",
@@ -219,7 +262,7 @@ def build_jenkins_fallback_targets(
                 team=target.team,
                 total_jobs="0",
                 lanes=tier_display,
-                excluded_versions="",
+                excluded_versions=excl_display,
             )
             if cfg.message.format is MessageFormat.BLOCKS:
                 payload = [{"type": "section", "text": {"type": "mrkdwn", "text": text}}]

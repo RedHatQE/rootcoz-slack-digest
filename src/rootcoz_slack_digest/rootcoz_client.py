@@ -100,6 +100,9 @@ class RootcozClient:
 
         fm = self._config.field_map
         config_vars = {"url": self._config.url.rstrip("/")}
+        excluded_versions = (
+            {v.strip() for v in exclude_versions if v.strip()} if exclude_versions else set()
+        )
         rows: list[JobRow] = []
         skipped_zero_failures = 0
         for job in payload:
@@ -111,7 +114,7 @@ class RootcozClient:
             version = str(resolve_path(job, fm.version) or "")
 
             # Check version exclusions
-            if exclude_versions and version in exclude_versions:
+            if excluded_versions and version.strip() in excluded_versions:
                 continue
 
             tier_raw = resolve_path(job, fm.tier)

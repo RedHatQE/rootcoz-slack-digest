@@ -317,7 +317,10 @@ class JenkinsClient:
                 continue
             meta = _parse_job_metadata(value)
             team_display = str(meta.get("team") or team_display)
-            version = str(meta.get("version") or version)
+            raw_ver = meta.get("version")
+            ver_s = str(raw_ver).strip() if raw_ver is not None else ""
+            if ver_s:
+                version = ver_s
             raw_labels = meta.get("labels")
             if isinstance(raw_labels, list):
                 labels = tuple(str(x) for x in raw_labels if x is not None and str(x).strip())

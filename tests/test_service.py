@@ -8,6 +8,7 @@ import pytest
 from fakes import FakeRootcozClient, StaticUsergroupResolver
 from rootcoz_slack_digest.models import (
     AppConfig,
+    DigestConfig,
     EmailConfig,
     EmailTargetConfig,
     JobRow,
@@ -536,3 +537,72 @@ def test_run_digest_celebration_counts_only_failing_jobs() -> None:
     assert "tier2-network-reviewed" in html_body
     assert "tier2-network-pass-1" not in html_body
     assert "tier2-network-pass-2" not in html_body
+
+
+def test_run_digest_injected_rows_applies_exclude_versions_and_patterns() -> None:
+    cfg = AppConfig(
+        digest=DigestConfig(
+            exclude_versions=["4.99"],
+            exclude_job_patterns=["s390x"],
+        ),
+        email=EmailConfig(enabled=True),
+    )
+    kept = JobRow(
+        job_id="j-keep",
+        job_name="tier2-network-4.22-gating",
+        tier="gating",
+        team="network",
+        version="4.22",
+        failure_count=2,
+        reviewed_count=0,
+        jenkins_url="https://jenkins.example/job/tier2-network-4.22-gating/1/",
+        rootcoz_url="https://rootcoz.example/results/j-keep",
+    )
+    excluded_version = JobRow(
+        job_id="j-499",
+        job_name="tier2-network-4.99-gating",
+        tier="gating",
+        team="network",
+        version="4.99",
+        failure_count=3,
+        reviewed_count=0,
+        jenkins_url="https://jenkins.example/job/tier2-network-4.99-gating/2/",
+        rootcoz_url="https://rootcoz.example/results/j-499",
+    )
+    excluded_pattern = JobRow(
+        job_id="j-s390x",
+        job_name="tier2-network-s390x-gating",
+        tier="gating",
+        team="network",
+        version="4.22",
+        failure_count=4,
+        reviewed_count=0,
+        jenkins_url="https://jenkins.example/job/tier2-network-s390x-gating/3/",
+        rootcoz_url="https://rootcoz.example/results/j-s390x",
+    )
+    fake_slack = _FakeSlack()
+    fake_email = _FakeEmail()
+    result = run_digest(
+        cfg,
+        dry_run=False,
+        date_from=date(2026, 7, 27),
+        date_to=date(2026, 8, 2),
+        rows=[kept, excluded_version, excluded_pattern],
+        targets=[_slack_and_email_target()],
+        usergroup_resolver=StaticUsergroupResolver({"network-qe": "S42"}),
+        slack_client=fake_slack,  # type: ignore[arg-type]
+        email_client=fake_email,  # type: ignore[arg-type]
+    )
+
+    assert [r.job_id for r in result.rows] == ["j-keep"]
+    assert [r.job_id for r in result.all_rows] == ["j-keep"]
+
+    slack_blob = str(result.payload)
+    assert "tier2-network-4.22-gating" in slack_blob
+    assert "tier2-network-4.99-gating" not in slack_blob
+    assert "tier2-network-s390x-gating" not in slack_blob
+
+    html_body = str(fake_email.sent[0]["html_body"])
+    assert "tier2-network-4.22-gating" in html_body
+    assert "tier2-network-4.99-gating" not in html_body
+    assert "tier2-network-s390x-gating" not in html_body

@@ -41,6 +41,7 @@ def _build(
     team: str = "virt-node",
     team_display: str = "REPLACE Display",
     rootcoz_url: str = "",
+    version: str = "",
     bundle: str = "v4.20.21.rhel9-10",
 ) -> JenkinsBuildRef:
     return JenkinsBuildRef(
@@ -52,6 +53,7 @@ def _build(
         team_display=team_display,
         team=team,
         rootcoz_url=rootcoz_url,
+        version=version,
         bundle=bundle,
         labels=("gate",),
     )
@@ -780,3 +782,496 @@ def test_zero_failure_inventory_row_suppresses_jenkins_miss() -> None:
     assert "Zero" in blob
     assert "job-a-gating" not in blob
     assert "missing" not in blob.lower()
+
+
+def test_annotate_misses_excludes_versions_before_max_miss_rows() -> None:
+    """exclude_versions must run before max_miss_rows capping and keep empty version."""
+    from rootcoz_slack_digest.digest_result import TargetResult
+    from rootcoz_slack_digest.jenkins_digest import annotate_slack_with_misses
+    from rootcoz_slack_digest.models import DigestConfig
+    from rootcoz_slack_digest.week import week_from_dates
+
+    window = week_from_dates(date(2026, 7, 27), date(2026, 8, 2))
+    target = Target(team="virt-node", slack=SlackTargetConfig(channel="C1"))
+    tr = TargetResult(target=target, payload="base", rows=[], total_jobs=0)
+
+    cfg_cap_one = AppConfig(
+        digest=DigestConfig(exclude_versions=["4.99", "5.99"]),
+        jenkins=JenkinsConfig(
+            url="https://jenkins.example",
+            user="u",
+            token="t",
+            miss_check=JenkinsMissCheckConfig(
+                enabled=True,
+                scopes=["gating"],
+                max_miss_rows=1,
+                attach_to_slack=True,
+            ),
+            team_map={"REPLACE Display": "virt-node"},
+        ),
+    )
+    misses = [
+        _build(name="excluded-499-gating", number=1, team="virt-node", version="4.99"),
+        _build(name="kept-422-gating", number=2, team="virt-node", version="4.22"),
+    ]
+    updated = annotate_slack_with_misses(
+        [tr],
+        misses=misses,
+        unmapped=[],
+        cfg=cfg_cap_one,
+        window=window,
+        resolver=None,
+    )
+    assert [r.job_name for r in updated[0].rows] == ["kept-422-gating"]
+
+    cfg_cap_two = AppConfig(
+        digest=DigestConfig(exclude_versions=["4.99", "5.99"]),
+        jenkins=JenkinsConfig(
+            url="https://jenkins.example",
+            user="u",
+            token="t",
+            miss_check=JenkinsMissCheckConfig(
+                enabled=True,
+                scopes=["gating"],
+                max_miss_rows=2,
+                attach_to_slack=True,
+            ),
+            team_map={"REPLACE Display": "virt-node"},
+        ),
+    )
+    misses_with_empty = [
+        _build(name="excluded-499-gating", number=1, team="virt-node", version="4.99"),
+        _build(name="kept-422-gating", number=2, team="virt-node", version="4.22"),
+        _build(name="kept-empty-version-gating", number=3, team="virt-node", version=""),
+    ]
+    updated_with_empty = annotate_slack_with_misses(
+        [tr],
+        misses=misses_with_empty,
+        unmapped=[],
+        cfg=cfg_cap_two,
+        window=window,
+        resolver=None,
+    )
+    assert [r.job_name for r in updated_with_empty[0].rows] == [
+        "kept-422-gating",
+        "kept-empty-version-gating",
+    ]
+
+    cfg_whitespace = AppConfig(
+        digest=DigestConfig(exclude_versions=[" 4.99 ", ""]),
+        jenkins=JenkinsConfig(
+            url="https://jenkins.example",
+            user="u",
+            token="t",
+            miss_check=JenkinsMissCheckConfig(
+                enabled=True,
+                scopes=["gating"],
+                max_miss_rows=2,
+                attach_to_slack=True,
+            ),
+            team_map={"REPLACE Display": "virt-node"},
+        ),
+    )
+    misses_with_whitespace = [
+        _build(name="excluded-499-gating", number=1, team="virt-node", version="4.99 "),
+        _build(name="kept-422-gating", number=2, team="virt-node", version="4.22"),
+        _build(name="kept-empty-version-gating", number=3, team="virt-node", version=""),
+    ]
+    updated_with_whitespace = annotate_slack_with_misses(
+        [tr],
+        misses=misses_with_whitespace,
+        unmapped=[],
+        cfg=cfg_whitespace,
+        window=window,
+        resolver=None,
+    )
+    assert [r.job_name for r in updated_with_whitespace[0].rows] == [
+        "kept-422-gating",
+        "kept-empty-version-gating",
+    ]
+    whitespace_blob = str(updated_with_whitespace[0].payload)
+    assert "(excl. 4.99)" in whitespace_blob
+    assert "(excl.  4.99 , )" not in whitespace_blob
+
+    cfg_blank = cfg_whitespace.model_copy(
+        update={"digest": DigestConfig(exclude_versions=["  "])},
+    )
+    updated_blank = annotate_slack_with_misses(
+        [tr],
+        misses=[_build(name="kept-422-gating", number=2, team="virt-node", version="4.22")],
+        unmapped=[],
+        cfg=cfg_blank,
+        window=window,
+        resolver=None,
+    )
+    assert "(excl." not in str(updated_blank[0].payload)
+
+
+def test_run_digest_excludes_versions_from_jenkins_misses() -> None:
+    """run_digest must drop excluded versions from Jenkins misses and celebrate if none remain."""
+    from rootcoz_slack_digest.models import DigestConfig
+
+    cfg = AppConfig(
+        digest=DigestConfig(exclude_versions=["4.99", "5.99"]),
+        jenkins=JenkinsConfig(
+            url="https://jenkins.example",
+            user="u",
+            token="t",
+            miss_check=JenkinsMissCheckConfig(enabled=True, scopes=["gating"]),
+            team_map={"REPLACE Display": "virt-node"},
+        ),
+    )
+    targets = [Target(team="virt-node", slack=SlackTargetConfig(channel="C1", usergroup="g"))]
+    resolver = StaticUsergroupResolver({"g": "S1"})
+
+    mixed_jenkins = _FakeJenkins(
+        [
+            _build(
+                name="job-499-gating",
+                number=1,
+                team="virt-node",
+                version="4.99",
+                bundle="v4.99.0",
+            ),
+            _build(
+                name="job-422-gating",
+                number=2,
+                team="virt-node",
+                version="4.22",
+                bundle="v4.22.0",
+            ),
+        ]
+    )
+    result = run_digest(
+        cfg,
+        dry_run=True,
+        date_from=date(2026, 7, 27),
+        date_to=date(2026, 8, 2),
+        targets=targets,
+        usergroup_resolver=resolver,
+        rootcoz_client=FakeRootcozClient(unreviewed=[], all_jobs=[]),  # type: ignore[arg-type]
+        jenkins_client=mixed_jenkins,  # type: ignore[arg-type]
+    )
+    assert [r.job_name for r in result.rows] == ["job-422-gating"]
+    blob = str(result.payload)
+    assert "job-422-gating" in blob
+    assert "job-499-gating" not in blob
+
+    only_excluded_jenkins = _FakeJenkins(
+        [
+            _build(
+                name="job-499-gating",
+                number=1,
+                team="virt-node",
+                version="4.99",
+                bundle="v4.99.0",
+            )
+        ]
+    )
+    celebration_result = run_digest(
+        cfg,
+        dry_run=True,
+        date_from=date(2026, 7, 27),
+        date_to=date(2026, 8, 2),
+        targets=targets,
+        usergroup_resolver=resolver,
+        rootcoz_client=FakeRootcozClient(unreviewed=[], all_jobs=[]),  # type: ignore[arg-type]
+        jenkins_client=only_excluded_jenkins,  # type: ignore[arg-type]
+    )
+    assert celebration_result.rows == []
+    assert isinstance(celebration_result.payload, list)
+    assert [b for b in celebration_result.payload if b.get("type") == "table"] == []
+    celebration_blob = str(celebration_result.payload)
+    assert "Zero" in celebration_blob
+    assert "job-499-gating" not in celebration_blob
+
+
+def test_jenkins_fallback_excludes_versions() -> None:
+    """Rootcoz-down fallback must honor digest.exclude_versions."""
+    from rootcoz_slack_digest.jenkins_digest import build_jenkins_fallback_targets
+    from rootcoz_slack_digest.models import DigestConfig
+    from rootcoz_slack_digest.week import week_from_dates
+
+    cfg = AppConfig(
+        digest=DigestConfig(exclude_versions=["4.99"]),
+        jenkins=JenkinsConfig(
+            url="https://jenkins.example",
+            user="u",
+            token="t",
+            miss_check=JenkinsMissCheckConfig(enabled=True, scopes=["gating"]),
+            team_map={"REPLACE Display": "virt-node"},
+        ),
+    )
+    targets = [Target(team="virt-node", slack=SlackTargetConfig(channel="C1"))]
+    builds = [
+        _build(name="job-499-gating", number=1, team="virt-node", version="4.99"),
+        _build(name="job-422-gating", number=2, team="virt-node", version="4.22"),
+    ]
+    results, all_rows = build_jenkins_fallback_targets(
+        cfg=cfg,
+        window=week_from_dates(date(2026, 7, 27), date(2026, 8, 2)),
+        targets=targets,
+        builds=builds,
+        resolver=None,
+    )
+    assert [r.job_name for r in results[0].rows] == ["job-422-gating"]
+    assert [r.job_name for r in all_rows] == ["job-422-gating"]
+    blob = str(results[0].payload)
+    assert "job-422-gating" in blob
+    assert "job-499-gating" not in blob
+
+
+def test_jenkins_fallback_all_excluded_celebrates_with_excl_header() -> None:
+    """All-excluded fallback builds must celebrate with the excluded-versions header."""
+    from rootcoz_slack_digest.jenkins_digest import build_jenkins_fallback_targets
+    from rootcoz_slack_digest.models import DigestConfig
+    from rootcoz_slack_digest.week import week_from_dates
+
+    cfg = AppConfig(
+        digest=DigestConfig(exclude_versions=["4.99"]),
+        jenkins=JenkinsConfig(
+            url="https://jenkins.example",
+            user="u",
+            token="t",
+            miss_check=JenkinsMissCheckConfig(enabled=True, scopes=["gating"]),
+            team_map={"REPLACE Display": "virt-node"},
+        ),
+    )
+    targets = [Target(team="virt-node", slack=SlackTargetConfig(channel="C1"))]
+    builds = [
+        _build(name="job-499-gating", number=1, team="virt-node", version="4.99"),
+    ]
+    results, all_rows = build_jenkins_fallback_targets(
+        cfg=cfg,
+        window=week_from_dates(date(2026, 7, 27), date(2026, 8, 2)),
+        targets=targets,
+        builds=builds,
+        resolver=None,
+    )
+    assert results[0].rows == []
+    assert all_rows == []
+    blob = str(results[0].payload)
+    assert "Zero" in blob
+    assert "(excl. 4.99)" in blob
+    assert "job-499-gating" not in blob
+
+
+def test_jenkins_client_extracts_job_metadata_version_for_filter_rows() -> None:
+    """JenkinsClient extracts JOB_METADATA.version across default, override, and blank override."""
+    import json
+    from datetime import UTC, datetime
+
+    from rootcoz_slack_digest.jenkins_client import JenkinsClient
+    from rootcoz_slack_digest.jenkins_digest import filter_rows
+    from rootcoz_slack_digest.models import DigestConfig
+    from rootcoz_slack_digest.week import week_from_dates
+
+    window = week_from_dates(date(2026, 7, 27), date(2026, 8, 2))
+    in_window_ms = int(datetime(2026, 7, 28, 12, 0, tzinfo=UTC).timestamp() * 1000)
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/view/gating/api/json":
+            return httpx.Response(
+                200,
+                json={
+                    "jobs": [
+                        {
+                            "name": "job-version-gating",
+                            "url": "https://jenkins.example/job/job-version-gating/",
+                        }
+                    ]
+                },
+            )
+        if path == "/job/job-version-gating/api/json":
+            return httpx.Response(
+                200,
+                json={
+                    "description": "",
+                    "property": [
+                        {
+                            "parameterDefinitions": [
+                                {
+                                    "name": "JOB_METADATA",
+                                    "defaultParameterValue": {
+                                        "value": json.dumps(
+                                            {
+                                                "team": "REPLACE Display",
+                                                "version": "4.99 ",
+                                                "labels": ["gate"],
+                                            }
+                                        )
+                                    },
+                                }
+                            ]
+                        }
+                    ],
+                    "builds": [
+                        {
+                            "number": 3,
+                            "url": "https://jenkins.example/job/job-version-gating/3/",
+                            "timestamp": in_window_ms,
+                            "result": "FAILURE",
+                        },
+                        {
+                            "number": 2,
+                            "url": "https://jenkins.example/job/job-version-gating/2/",
+                            "timestamp": in_window_ms,
+                            "result": "FAILURE",
+                        },
+                        {
+                            "number": 1,
+                            "url": "https://jenkins.example/job/job-version-gating/1/",
+                            "timestamp": in_window_ms,
+                            "result": "FAILURE",
+                        },
+                    ],
+                },
+            )
+        if path == "/job/job-version-gating/1/api/json":
+            return httpx.Response(200, json={"description": "", "actions": []})
+        if path == "/job/job-version-gating/2/api/json":
+            return httpx.Response(
+                200,
+                json={
+                    "description": "",
+                    "actions": [
+                        {
+                            "parameters": [
+                                {
+                                    "name": "JOB_METADATA",
+                                    "value": json.dumps({"version": "4.22"}),
+                                }
+                            ]
+                        }
+                    ],
+                },
+            )
+        if path == "/job/job-version-gating/3/api/json":
+            return httpx.Response(
+                200,
+                json={
+                    "description": "",
+                    "actions": [
+                        {
+                            "parameters": [
+                                {
+                                    "name": "JOB_METADATA",
+                                    "value": json.dumps({"version": "  "}),
+                                }
+                            ]
+                        }
+                    ],
+                },
+            )
+        return httpx.Response(404)
+
+    jenkins_cfg = JenkinsConfig(
+        url="https://jenkins.example",
+        user="u",
+        token="t",
+        miss_check=JenkinsMissCheckConfig(
+            enabled=True,
+            view_path="/view/gating/",
+            scopes=["gating"],
+        ),
+        team_map={"REPLACE Display": "virt-node"},
+    )
+    with httpx.Client(
+        base_url="https://jenkins.example/",
+        transport=httpx.MockTransport(_handler),
+    ) as http_client:
+        client = JenkinsClient(jenkins_cfg, client=http_client)
+        builds = client.fetch_builds_in_window(window)
+
+    by_num = {b.build_number: b for b in builds}
+    assert set(by_num) == {1, 2, 3}
+    assert by_num[1].version == "4.99"
+    assert by_num[2].version == "4.22"
+    assert by_num[3].version == "4.99"
+
+    cfg = AppConfig(
+        digest=DigestConfig(exclude_versions=["4.99"]),
+        jenkins=jenkins_cfg,
+    )
+    rows = [jenkins_build_to_job_row(b, tier="gating", rootcoz_missing=True) for b in builds]
+    filtered = filter_rows(rows, cfg)
+    assert [(r.build_number, r.version) for r in filtered] == [(2, "4.22")]
+
+
+def test_unmapped_excluded_builds_do_not_emit_unmapped_warning() -> None:
+    """Excluded unmapped Jenkins builds must not emit the unmapped team warning."""
+    from rootcoz_slack_digest.digest_result import TargetResult
+    from rootcoz_slack_digest.jenkins_digest import (
+        annotate_slack_with_misses,
+        build_jenkins_fallback_targets,
+    )
+    from rootcoz_slack_digest.models import DigestConfig
+    from rootcoz_slack_digest.week import week_from_dates
+
+    cfg = AppConfig(
+        digest=DigestConfig(
+            exclude_versions=["4.99"],
+            exclude_job_patterns=["s390x"],
+        ),
+        jenkins=JenkinsConfig(
+            url="https://jenkins.example",
+            user="u",
+            token="t",
+            miss_check=JenkinsMissCheckConfig(enabled=True, scopes=["gating"]),
+            team_map={"REPLACE Display": "virt-node"},
+        ),
+    )
+    window = week_from_dates(date(2026, 7, 27), date(2026, 8, 2))
+    target = Target(team="virt-node", slack=SlackTargetConfig(channel="C1", usergroup="g"))
+    excluded_unmapped = [
+        _build(
+            name="exp-499-gating",
+            number=1,
+            team="",
+            team_display="Experimental Team",
+            version="4.99",
+        ),
+        _build(
+            name="exp-s390x-gating",
+            number=2,
+            team="",
+            team_display="Experimental Team",
+            version="4.22",
+        ),
+    ]
+
+    tr = TargetResult(target=target, payload="base", rows=[], total_jobs=0)
+    annotated = annotate_slack_with_misses(
+        [tr],
+        misses=[],
+        unmapped=excluded_unmapped,
+        cfg=cfg,
+        window=window,
+        resolver=None,
+    )
+    assert "Unmapped Jenkins team" not in str(annotated[0].payload)
+    assert "Experimental Team" not in str(annotated[0].payload)
+
+    digest_result = run_digest(
+        cfg,
+        dry_run=True,
+        date_from=date(2026, 7, 27),
+        date_to=date(2026, 8, 2),
+        targets=[target],
+        usergroup_resolver=StaticUsergroupResolver({"g": "S1"}),
+        rootcoz_client=FakeRootcozClient(unreviewed=[], all_jobs=[]),  # type: ignore[arg-type]
+        jenkins_client=_FakeJenkins(excluded_unmapped),  # type: ignore[arg-type]
+    )
+    assert "Unmapped Jenkins team" not in str(digest_result.payload)
+    assert "Experimental Team" not in str(digest_result.payload)
+
+    fallback_results, _ = build_jenkins_fallback_targets(
+        cfg=cfg,
+        window=window,
+        targets=[target],
+        builds=excluded_unmapped,
+        resolver=None,
+    )
+    assert "Unmapped Jenkins team" not in str(fallback_results[0].payload)
+    assert "Experimental Team" not in str(fallback_results[0].payload)

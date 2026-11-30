@@ -34,13 +34,18 @@ When `[jenkins.miss_check] enabled = true`, before Slack post the digest may:
 2. Keep only gating jobs: name contains `require_name_substring` (default `gating`)
    and `JOB_METADATA.labels` includes `require_labels` (default `gate`) — drops
    non-gating view members such as `test-ssp-cnv-4.18`
-3. Read `JOB_METADATA.team` and map via `[jenkins.team_map]` to TARGETS slugs;
-   read bundle from `DATA_BUNDLE_VERSION`
-4. Diff against rootcoz inventory (which includes all recorded jobs, including
+3. Read `JOB_METADATA.team` (mapped via `[jenkins.team_map]` to `TARGETS`
+   slugs), `JOB_METADATA.version` (used by `digest.exclude_versions`; builds
+   with missing/empty `JOB_METADATA.version` are kept), and bundle from
+   `DATA_BUNDLE_VERSION`
+4. Diff against the unfiltered rootcoz presence inventory (including
    `failure_count == 0`, so recorded builds are not flagged as false-positive
    misses); merge misses into the **same** Slack digest table with
-   rootcoz=`missing` (Job / Bundle / reviewed / rootcoz). Jenkins miss and
-   fallback rows remain governed by `build_results` (never `SUCCESS`)
+   rootcoz=`missing` (Job / Bundle / reviewed / rootcoz). Jenkins miss rows
+   (before `max_miss_rows` capping) and fallback rows apply
+   `digest.exclude_job_patterns` and `digest.exclude_versions` (excluded builds
+   do not emit unmapped-team warnings) and remain governed by `build_results`
+   (never `SUCCESS`)
 5. If Jenkins is down: still send rootcoz digests + Slack comment
 6. If rootcoz is down: per-team Slack digests from Jenkins + comment; include
    rootcoz `/results/` links when found on the job/build
