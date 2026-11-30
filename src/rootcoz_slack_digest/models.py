@@ -94,6 +94,7 @@ class JobRow(BaseModel):
     bundle: str = ""
     # Jenkins miss-check: show rootcoz column as ``missing`` (same digest table).
     rootcoz_missing: bool = False
+    rootcoz_missing_reason: str = ""
 
     @property
     def not_reviewed(self) -> int:

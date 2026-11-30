@@ -2,10 +2,48 @@
 
 from __future__ import annotations
 
+import re
 from urllib.parse import urlparse, urlunparse
 
 from rootcoz_slack_digest.jenkins_client import JenkinsBuildRef
 from rootcoz_slack_digest.models import JobRow
+
+JENKINS_EXCEPTION_REASON = "Jenkins exception"
+
+_JENKINS_EXCEPTION_RE = re.compile(
+    "|".join(
+        (
+            r"\bAgentOfflineException\b",
+            r"\bFlowInterruptedException\b",
+            r"\bChannelClosedException\b",
+            r"\bRequestAbortedException\b",
+            r"java\.io\.IOException:\s*Remote call on\b",
+            r"java\.lang\.OutOfMemoryError\b",
+            (
+                r"(?m:^(?:\[[^\]\n]+\])?[ \t]+at[ \t]+(?:PluginClassLoader[^/\n]*//)?(?:"
+                r"hudson\.remoting\.|"
+                r"hudson\.Launcher\b|"
+                r"hudson\.Proc\$|"
+                r"jenkins\.model\.Jenkins\b|"
+                r"jenkins\.security\.ImpersonatingExecutorService\b|"
+                r"org\.jenkinsci\.plugins\.workflow\.cps\.CpsVmExecutorService\b|"
+                r"org\.jenkins\.plugins\.lockableresources\.FreeDeadJobs\b"
+                r"))"
+            ),
+        )
+    )
+)
+
+
+def detect_jenkins_exception(console_tail: str, *, tail_lines: int = 50) -> bool:
+    """Return True when the tail of a Jenkins console log shows a Jenkins/JVM exception."""
+    if not console_tail or tail_lines <= 0:
+        return False
+    non_empty = [line for line in console_tail.splitlines() if line.strip()]
+    if not non_empty:
+        return False
+    tail = "\n".join(non_empty[-tail_lines:])
+    return bool(_JENKINS_EXCEPTION_RE.search(tail))
 
 
 def normalize_jenkins_url(url: str) -> str:
@@ -98,6 +136,7 @@ def jenkins_build_to_job_row(
     *,
     tier: str,
     rootcoz_missing: bool = False,
+    rootcoz_missing_reason: str = "",
 ) -> JobRow:
     """Convert a Jenkins build into a digest row (review counts unknown)."""
     return JobRow(
@@ -113,4 +152,5 @@ def jenkins_build_to_job_row(
         version=build.version,
         bundle=build.bundle,
         rootcoz_missing=rootcoz_missing,
+        rootcoz_missing_reason=rootcoz_missing_reason if rootcoz_missing else "",
     )

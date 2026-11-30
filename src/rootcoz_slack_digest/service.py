@@ -20,6 +20,7 @@ from rootcoz_slack_digest.jenkins_digest import (
     build_jenkins_fallback_targets,
     fetch_jenkins_builds,
     filter_rows,
+    open_jenkins_client,
 )
 from rootcoz_slack_digest.jenkins_miss_check import find_missing_builds, unmapped_builds
 from rootcoz_slack_digest.mentions import (
@@ -354,26 +355,43 @@ def run_digest(
                     "_⚠️ Jenkins miss-check skipped (rootcoz inventory unavailable)._",
                 )
             else:
-                builds = fetch_jenkins_builds(cfg, window, jenkins_client)
-                if builds is None:
+                jenkins_entered = False
+                jenkins_failed = False
+                try:
+                    with open_jenkins_client(cfg, jenkins_client) as jc:
+                        jenkins_entered = True
+                        try:
+                            builds = jc.fetch_builds_in_window(window)
+                        except Exception:
+                            logger.exception("Jenkins miss-check / fallback failed")
+                            builds = None
+                        if builds is None:
+                            jenkins_failed = True
+                        else:
+                            target_teams = {t.team for t in resolved_targets}
+                            scoped = [b for b in builds if (not b.team) or b.team in target_teams]
+                            misses = find_missing_builds(scoped, inventory_rows)
+                            unmapped = unmapped_builds(builds)
+                            target_results = annotate_slack_with_misses(
+                                target_results,
+                                misses=misses,
+                                unmapped=unmapped,
+                                cfg=cfg,
+                                window=window,
+                                resolver=resolver,
+                                console_tail_fetcher=getattr(jc, "fetch_console_tail", None),
+                            )
+                            all_rows = [row for tr in target_results for row in tr.rows]
+                except Exception:
+                    if jenkins_entered:
+                        raise
+                    logger.exception("Jenkins miss-check / fallback failed")
+                    jenkins_failed = True
+                if jenkins_failed:
                     target_results = annotate_slack_comment(
                         target_results,
                         COMMENT_JENKINS_DOWN,
                     )
-                else:
-                    target_teams = {t.team for t in resolved_targets}
-                    scoped = [b for b in builds if (not b.team) or b.team in target_teams]
-                    misses = find_missing_builds(scoped, inventory_rows)
-                    unmapped = unmapped_builds(builds)
-                    target_results = annotate_slack_with_misses(
-                        target_results,
-                        misses=misses,
-                        unmapped=unmapped,
-                        cfg=cfg,
-                        window=window,
-                        resolver=resolver,
-                    )
-                    all_rows = [row for tr in target_results for row in tr.rows]
     finally:
         if own_rootcoz and client is not None:
             client.close()

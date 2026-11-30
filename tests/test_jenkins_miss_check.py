@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from datetime import date
 
 import httpx
+import pytest
 
 from fakes import FakeRootcozClient, StaticUsergroupResolver
 from rootcoz_slack_digest.jenkins_client import (
@@ -13,6 +15,7 @@ from rootcoz_slack_digest.jenkins_client import (
     map_jenkins_team,
 )
 from rootcoz_slack_digest.jenkins_miss_check import (
+    detect_jenkins_exception,
     find_missing_builds,
     jenkins_build_to_job_row,
     normalize_jenkins_url,
@@ -1275,3 +1278,527 @@ def test_unmapped_excluded_builds_do_not_emit_unmapped_warning() -> None:
     )
     assert "Unmapped Jenkins team" not in str(fallback_results[0].payload)
     assert "Experimental Team" not in str(fallback_results[0].payload)
+
+
+def _block_table_rootcoz_by_job(payload: object) -> dict[str, str]:
+    """Extract {job_name: rootcoz_cell_text} from the first Slack table block."""
+    assert isinstance(payload, list)
+    tables = [b for b in payload if isinstance(b, dict) and b.get("type") == "table"]
+    assert len(tables) == 1
+    table_rows = tables[0]["rows"]
+    assert isinstance(table_rows, list)
+    result: dict[str, str] = {}
+    for row in table_rows[1:]:
+        job_name = row[0]["elements"][0]["elements"][0]["text"]
+        rootcoz_text = row[3]["text"]
+        result[job_name] = rootcoz_text
+    return result
+
+
+@pytest.mark.parametrize(
+    "console_tail",
+    [
+        (
+            "Running on agent-1 in /workspace/job\n"
+            "org.jenkinsci.plugins.workflow.support.steps.AgentOfflineException: "
+            "Unable to create live FilePath\n"
+            "Finished: FAILURE\n"
+        ),
+        (
+            "Cancelling nested steps due to agent disconnect\n"
+            "org.jenkinsci.plugins.workflow.steps.FlowInterruptedException: "
+            "Agent was removed\n"
+            "Finished: FAILURE\n"
+        ),
+        ("java.io.IOException: Remote call on agent-xyz failed\nFinished: FAILURE\n"),
+        (
+            "Caused by: java.lang.OutOfMemoryError: unable to create native thread\n"
+            "Finished: FAILURE\n"
+        ),
+        (
+            "\tat hudson.remoting.SingleLaneExecutorService$1.run("
+            "SingleLaneExecutorService.java:139)\n"
+        ),
+        (
+            "\tat PluginClassLoader for workflow-cps//"
+            "org.jenkinsci.plugins.workflow.cps.CpsVmExecutorService$1.call("
+            "CpsVmExecutorService.java:144)\n"
+        ),
+        (
+            "\tat PluginClassLoader for lockable-resources//"
+            "org.jenkins.plugins.lockableresources.FreeDeadJobs."
+            "freePostMortemResources(FreeDeadJobs.java:99)\n"
+        ),
+        (
+            "[2026-11-26T15:17:12.752Z] \tat hudson.remoting.SingleLaneExecutorService$1.run("
+            "SingleLaneExecutorService.java:139)"
+        ),
+        (
+            "[2026-11-26T15:17:12.752Z]\tat hudson.remoting.SingleLaneExecutorService$1.run("
+            "SingleLaneExecutorService.java:139)"
+        ),
+        (
+            "[2026-11-26T15:17:12.752Z] at hudson.remoting.SingleLaneExecutorService$1.run("
+            "SingleLaneExecutorService.java:139)"
+        ),
+        (
+            "[2026-11-26T15:52:09.541Z] \tat PluginClassLoader for lockable-resources//"
+            "org.jenkins.plugins.lockableresources.FreeDeadJobs."
+            "freePostMortemResources(FreeDeadJobs.java:37)"
+        ),
+    ],
+)
+def test_detect_jenkins_exception_positive_cases(console_tail: str) -> None:
+    """Known Jenkins/remoting/JVM exception traces in console tail are detected."""
+    assert detect_jenkins_exception(console_tail) is True
+
+
+def test_detect_jenkins_exception_negative_and_tail_window() -> None:
+    """Empty logs, normal failures, benign plugin logs, and stale traces return False."""
+    assert detect_jenkins_exception("") is False
+    assert detect_jenkins_exception("   \n\n\t\n") is False
+
+    normal_failure = (
+        "FAILED tests/test_vm.py::test_start - AssertionError\n"
+        "ERROR: script returned exit code 1\n"
+        "Finished: FAILURE\n"
+    )
+    assert detect_jenkins_exception(normal_failure) is False
+
+    pipeline_script_failure = (
+        "Also:   org.jenkinsci.plugins.workflow.actions.ErrorAction$ErrorId: "
+        "12345678-aaaa-bbbb-cccc-1234567890ab\n"
+        "ERROR: script returned exit code 1\n"
+        "Finished: FAILURE"
+    )
+    assert detect_jenkins_exception(pipeline_script_failure) is False
+
+    assert (
+        detect_jenkins_exception(
+            "WARNING: org.jenkinsci.plugins.workflow.steps.EchoStep deprecated option\n"
+            "Finished: FAILURE\n"
+        )
+        is False
+    )
+    assert (
+        detect_jenkins_exception(
+            "INFO: hudson.remoting.Launcher connected to controller\nFinished: FAILURE\n"
+        )
+        is False
+    )
+    assert detect_jenkins_exception("  at\nhudson.remoting.Launcher") is False
+    assert detect_jenkins_exception("[2026-11-26\n]  at\nhudson.remoting.Launcher") is False
+
+    stale_exception = (
+        "org.jenkinsci.plugins.workflow.support.steps.AgentOfflineException: "
+        "Unable to create live FilePath\n"
+        + "\n".join(f"FAILED tests/test_vm.py::test_case_{i} - AssertionError" for i in range(60))
+        + "\n"
+    )
+    assert detect_jenkins_exception(stale_exception) is False
+
+
+class _ChunkedStream(httpx.SyncByteStream):
+    """SyncByteStream yielding explicit byte chunks while tracking how many were read."""
+
+    def __init__(self, chunks: list[bytes]) -> None:
+        self._chunks = chunks
+        self.yielded = 0
+
+    def __iter__(self) -> Iterator[bytes]:
+        for chunk in self._chunks:
+            self.yielded += 1
+            yield chunk
+
+
+def _jenkins_cfg_for_console_tests() -> JenkinsConfig:
+    return JenkinsConfig(
+        url="https://jenkins.example",
+        user="u",
+        token="t",
+        miss_check=JenkinsMissCheckConfig(enabled=True, scopes=["gating"]),
+    )
+
+
+def test_fetch_console_tail_uses_progressive_text_fast_path() -> None:
+    """HEAD progressiveText X-Text-Size fetches only the trailing byte range via start=."""
+    from rootcoz_slack_digest.jenkins_client import JenkinsClient
+
+    seen: list[tuple[str, str]] = []
+    expected_tail = b"0123456789abcdefTAIL-END-MARKER\n"
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.method, str(request.url)))
+        if request.url.path == "/job/prog/1/logText/progressiveText":
+            if request.method == "HEAD":
+                return httpx.Response(200, headers={"X-Text-Size": "1000"})
+            if request.method == "GET" and request.url.params.get("start") == "968":
+                return httpx.Response(200, content=expected_tail)
+        return httpx.Response(404)
+
+    with httpx.Client(
+        base_url="https://jenkins.example/",
+        transport=httpx.MockTransport(_handler),
+    ) as http_client:
+        client = JenkinsClient(_jenkins_cfg_for_console_tests(), client=http_client)
+        tail = client.fetch_console_tail("https://jenkins.example/job/prog/1/", max_bytes=32)
+
+    assert tail == expected_tail.decode("utf-8")
+    assert seen == [
+        ("HEAD", "https://jenkins.example/job/prog/1/logText/progressiveText"),
+        ("GET", "https://jenkins.example/job/prog/1/logText/progressiveText?start=968"),
+    ]
+    assert not any("consoleText" in url for _, url in seen)
+
+
+@pytest.mark.parametrize("head_response", ["404", "no_size_header"])
+def test_fetch_console_tail_falls_back_to_chunked_console_text(head_response: str) -> None:
+    """Fallback streams small chunks and reassembles split multi-byte UTF-8 across boundaries."""
+    from rootcoz_slack_digest.jenkins_client import JenkinsClient
+
+    seen: list[tuple[str, str]] = []
+    # Every chunk is smaller than max_bytes=20; "é" (b"\xc3\xa9") splits across chunks 3 and 4.
+    chunks = [
+        b"0123456789",
+        b"abcdefghij",
+        b"klmnopqrst",
+        b"uvwxyz123\xc3",
+        b"\xa9-TAIL!\n",
+    ]
+    assert all(len(c) < 20 for c in chunks)
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.method, str(request.url)))
+        if request.url.path == "/job/chunked/1/logText/progressiveText":
+            if head_response == "404":
+                return httpx.Response(404)
+            return httpx.Response(200)
+        if request.url.path == "/job/chunked/1/consoleText":
+            return httpx.Response(200, stream=_ChunkedStream(chunks))
+        return httpx.Response(404)
+
+    with httpx.Client(
+        base_url="https://jenkins.example/",
+        transport=httpx.MockTransport(_handler),
+    ) as http_client:
+        client = JenkinsClient(_jenkins_cfg_for_console_tests(), client=http_client)
+        tail = client.fetch_console_tail("https://jenkins.example/job/chunked/1/", max_bytes=20)
+
+    assert tail == "stuvwxyz123é-TAIL!\n"
+    assert "\ufffd" not in tail
+    assert seen == [
+        ("HEAD", "https://jenkins.example/job/chunked/1/logText/progressiveText"),
+        ("GET", "https://jenkins.example/job/chunked/1/consoleText"),
+    ]
+
+
+def test_fetch_console_tail_aborts_when_max_download_bytes_exceeded() -> None:
+    """consoleText fallback aborts early and returns '' when max_download_bytes is exceeded."""
+    from rootcoz_slack_digest.jenkins_client import JenkinsClient
+
+    huge_stream = _ChunkedStream([b"x" * 16 for _ in range(20)])
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/job/huge/1/consoleText":
+            return httpx.Response(200, stream=huge_stream)
+        return httpx.Response(404)
+
+    with httpx.Client(
+        base_url="https://jenkins.example/",
+        transport=httpx.MockTransport(_handler),
+    ) as http_client:
+        client = JenkinsClient(_jenkins_cfg_for_console_tests(), client=http_client)
+        tail = client.fetch_console_tail(
+            "https://jenkins.example/job/huge/1/",
+            max_bytes=16,
+            max_download_bytes=64,
+        )
+
+    assert tail == ""
+    assert huge_stream.yielded < 20
+
+
+def test_fetch_console_tail_progressive_text_honors_max_download_bytes() -> None:
+    """progressiveText clamps start= to max_download_bytes and aborts without fallback on cap."""
+    from rootcoz_slack_digest.jenkins_client import JenkinsClient
+
+    seen: list[tuple[str, str]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.method, str(request.url)))
+        if request.url.path == "/job/prog-cap/1/logText/progressiveText":
+            if request.method == "HEAD":
+                return httpx.Response(200, headers={"X-Text-Size": "1000"})
+            if request.method == "GET":
+                return httpx.Response(200, content=b"x" * 64)
+        return httpx.Response(404)
+
+    with httpx.Client(
+        base_url="https://jenkins.example/",
+        transport=httpx.MockTransport(_handler),
+    ) as http_client:
+        client = JenkinsClient(_jenkins_cfg_for_console_tests(), client=http_client)
+        tail = client.fetch_console_tail(
+            "https://jenkins.example/job/prog-cap/1/",
+            max_bytes=64,
+            max_download_bytes=32,
+        )
+
+    assert tail == ""
+    assert seen == [
+        ("HEAD", "https://jenkins.example/job/prog-cap/1/logText/progressiveText"),
+        ("GET", "https://jenkins.example/job/prog-cap/1/logText/progressiveText?start=968"),
+    ]
+    assert not any("consoleText" in url for _, url in seen)
+
+
+@pytest.mark.parametrize("head_outcome", ["connect_error", "403", "500", "302"])
+def test_fetch_console_tail_fails_fast_on_head_errors_and_redirects(head_outcome: str) -> None:
+    """HEAD errors/auth-denials/redirects return '' in 1 request without consoleText fallback."""
+    from rootcoz_slack_digest.jenkins_client import JenkinsClient
+
+    seen: list[tuple[str, str]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.method, str(request.url)))
+        if request.url.path == "/job/failfast/1/logText/progressiveText":
+            if head_outcome == "connect_error":
+                msg = "connection refused"
+                raise httpx.ConnectError(msg, request=request)
+            if head_outcome == "302":
+                return httpx.Response(
+                    302,
+                    headers={"Location": "https://evil.example/consoleText"},
+                )
+            return httpx.Response(int(head_outcome))
+        return httpx.Response(200, content=b"should-not-be-fetched")
+
+    with httpx.Client(
+        base_url="https://jenkins.example/",
+        transport=httpx.MockTransport(_handler),
+        follow_redirects=True,
+    ) as http_client:
+        client = JenkinsClient(_jenkins_cfg_for_console_tests(), client=http_client)
+        tail = client.fetch_console_tail("https://jenkins.example/job/failfast/1/")
+
+    assert tail == ""
+    assert seen == [
+        ("HEAD", "https://jenkins.example/job/failfast/1/logText/progressiveText"),
+    ]
+
+
+def test_fetch_console_tail_streams_bounded_tail_and_guards_origin() -> None:
+    """fetch_console_tail blocks off-origin URLs, redirects, root URLs, and handles errors."""
+    from rootcoz_slack_digest.jenkins_client import JenkinsClient
+
+    seen: list[tuple[str, str]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.method, str(request.url)))
+        path = request.url.path
+        if path in {
+            "/job/redir/1/logText/progressiveText",
+            "/job/redir-fallback/4/consoleText",
+        }:
+            return httpx.Response(302, headers={"Location": "https://evil.example/consoleText"})
+        if path == "/job/err500/2/consoleText":
+            return httpx.Response(500, text="Internal Server Error")
+        if path == "/job/down/3/consoleText":
+            msg = "connection refused"
+            raise httpx.ConnectError(msg, request=request)
+        return httpx.Response(404)
+
+    # Enable follow_redirects=True on the injected client to prove fetch_console_tail
+    # enforces follow_redirects=False per request.
+    with httpx.Client(
+        base_url="https://jenkins.example/",
+        transport=httpx.MockTransport(_handler),
+        follow_redirects=True,
+    ) as http_client:
+        client = JenkinsClient(_jenkins_cfg_for_console_tests(), client=http_client)
+
+        assert client.fetch_console_tail("https://jenkins.example/") == ""
+        assert seen == []
+
+        assert client.fetch_console_tail("https://evil.example/job/foo/1/") == ""
+        assert seen == []
+
+        assert client.fetch_console_tail("https://jenkins.example/job/redir/1/") == ""
+        assert seen == [
+            ("HEAD", "https://jenkins.example/job/redir/1/logText/progressiveText"),
+        ]
+
+        assert client.fetch_console_tail("https://jenkins.example/job/redir-fallback/4/") == ""
+        assert not any("evil.example" in url for _, url in seen)
+
+        assert client.fetch_console_tail("https://jenkins.example/job/err500/2/") == ""
+        assert client.fetch_console_tail("https://jenkins.example/job/down/3/") == ""
+
+
+def test_annotate_misses_labels_jenkins_exception_and_skips_excluded_and_capped() -> None:
+    """Console tail inspection runs only for kept/capped misses and degrades cleanly on errors."""
+    from rootcoz_slack_digest.digest_result import TargetResult
+    from rootcoz_slack_digest.jenkins_digest import annotate_slack_with_misses
+    from rootcoz_slack_digest.models import DigestConfig
+    from rootcoz_slack_digest.week import week_from_dates
+
+    cfg = AppConfig(
+        digest=DigestConfig(exclude_versions=["4.99"]),
+        jenkins=JenkinsConfig(
+            url="https://jenkins.example",
+            user="u",
+            token="t",
+            miss_check=JenkinsMissCheckConfig(
+                enabled=True,
+                scopes=["gating"],
+                max_miss_rows=2,
+                attach_to_slack=True,
+            ),
+            team_map={"REPLACE Display": "virt-node"},
+        ),
+    )
+    window = week_from_dates(date(2026, 7, 27), date(2026, 8, 2))
+    target = Target(team="virt-node", slack=SlackTargetConfig(channel="C1"))
+    tr = TargetResult(target=target, payload="base", rows=[], total_jobs=0)
+
+    excluded_build = _build(
+        name="excluded-499-gating",
+        number=1,
+        team="virt-node",
+        version="4.99",
+    )
+    exc_build = _build(
+        name="agent-offline-gating",
+        number=2,
+        team="virt-node",
+        version="4.22",
+    )
+    normal_build = _build(
+        name="normal-fail-gating",
+        number=3,
+        team="virt-node",
+        version="4.22",
+    )
+    capped_build = _build(
+        name="capped-out-gating",
+        number=4,
+        team="virt-node",
+        version="4.22",
+    )
+
+    fetched_urls: list[str] = []
+    tails = {
+        exc_build.jenkins_url: (
+            "org.jenkinsci.plugins.workflow.support.steps.AgentOfflineException: "
+            "Unable to create live FilePath\n"
+            "Finished: FAILURE\n"
+        ),
+        normal_build.jenkins_url: (
+            "FAILED tests/test_vm.py::test_start - AssertionError\n"
+            "ERROR: script returned exit code 1\n"
+            "Finished: FAILURE\n"
+        ),
+    }
+
+    def _spy(url: str) -> str:
+        fetched_urls.append(url)
+        return tails.get(url, "")
+
+    updated = annotate_slack_with_misses(
+        [tr],
+        misses=[excluded_build, exc_build, normal_build, capped_build],
+        unmapped=[],
+        cfg=cfg,
+        window=window,
+        resolver=None,
+        console_tail_fetcher=_spy,
+    )
+
+    assert fetched_urls == [exc_build.jenkins_url, normal_build.jenkins_url]
+    rows_by_name = {r.job_name: r for r in updated[0].rows}
+    assert set(rows_by_name) == {"agent-offline-gating", "normal-fail-gating"}
+    assert rows_by_name["agent-offline-gating"].rootcoz_missing_reason == "Jenkins exception"
+    assert rows_by_name["normal-fail-gating"].rootcoz_missing_reason == ""
+
+    rootcoz_cells = _block_table_rootcoz_by_job(updated[0].payload)
+    assert rootcoz_cells == {
+        "agent-offline-gating": "missing (Jenkins exception)",
+        "normal-fail-gating": "missing",
+    }
+
+    def _raising_fetcher(url: str) -> str:
+        msg = f"failed fetching {url}"
+        raise RuntimeError(msg)
+
+    degraded = annotate_slack_with_misses(
+        [tr],
+        misses=[exc_build],
+        unmapped=[],
+        cfg=cfg,
+        window=window,
+        resolver=None,
+        console_tail_fetcher=_raising_fetcher,
+    )
+    assert len(degraded[0].rows) == 1
+    assert degraded[0].rows[0].rootcoz_missing_reason == ""
+    assert _block_table_rootcoz_by_job(degraded[0].payload) == {
+        "agent-offline-gating": "missing",
+    }
+
+
+def test_run_digest_annotates_jenkins_exception_via_client_console_tail() -> None:
+    """run_digest wires JenkinsClient.fetch_console_tail into Slack miss annotation."""
+
+    class _FakeJenkinsWithConsole(_FakeJenkins):
+        def __init__(
+            self,
+            builds: list[JenkinsBuildRef],
+            console_tails: dict[str, str],
+        ) -> None:
+            super().__init__(builds)
+            self._console_tails = console_tails
+
+        def fetch_console_tail(self, build_url: str, *, max_bytes: int = 16_384) -> str:
+            del max_bytes
+            return self._console_tails.get(build_url, "")
+
+    cfg = _cfg_miss_enabled()
+    exc_build = _build(name="agent-offline-gating", number=10, team="virt-node")
+    normal_build = _build(name="pytest-fail-gating", number=11, team="virt-node")
+    jenkins = _FakeJenkinsWithConsole(
+        [exc_build, normal_build],
+        {
+            exc_build.jenkins_url: (
+                "org.jenkinsci.plugins.workflow.support.steps.AgentOfflineException: "
+                "Unable to create live FilePath\n"
+                "Finished: FAILURE\n"
+            ),
+            normal_build.jenkins_url: (
+                "FAILED tests/test_vm.py::test_start - AssertionError\nFinished: FAILURE\n"
+            ),
+        },
+    )
+
+    result = run_digest(
+        cfg,
+        dry_run=True,
+        date_from=date(2026, 7, 27),
+        date_to=date(2026, 8, 2),
+        targets=[
+            Target(
+                team="virt-node",
+                slack=SlackTargetConfig(channel="C1", usergroup="g"),
+            )
+        ],
+        usergroup_resolver=StaticUsergroupResolver({"g": "S1"}),
+        rootcoz_client=FakeRootcozClient(unreviewed=[], all_jobs=[]),  # type: ignore[arg-type]
+        jenkins_client=jenkins,  # type: ignore[arg-type]
+    )
+
+    rows_by_name = {r.job_name: r for r in result.rows}
+    assert rows_by_name["agent-offline-gating"].rootcoz_missing_reason == "Jenkins exception"
+    assert rows_by_name["pytest-fail-gating"].rootcoz_missing_reason == ""
+    assert _block_table_rootcoz_by_job(result.payload) == {
+        "agent-offline-gating": "missing (Jenkins exception)",
+        "pytest-fail-gating": "missing",
+    }

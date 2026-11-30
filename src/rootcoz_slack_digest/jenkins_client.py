@@ -6,6 +6,7 @@ import json
 import logging
 import posixpath
 import re
+from collections import deque
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import quote, unquote, urljoin, urlparse
@@ -219,6 +220,39 @@ def _parse_job_metadata(raw: object) -> dict[str, Any]:
     return parsed if isinstance(parsed, dict) else {}
 
 
+def _read_bounded_tail(
+    resp: httpx.Response,
+    *,
+    max_bytes: int,
+    max_download_bytes: int,
+) -> str | None:
+    """Stream at most ``max_download_bytes`` and return the trailing ``max_bytes`` decoded."""
+    if max_bytes <= 0 or max_download_bytes <= 0:
+        return ""
+    chunks: deque[bytes] = deque()
+    buffered_bytes = 0
+    total_read = 0
+    for chunk in resp.iter_bytes(chunk_size=min(max_bytes, 16_384)):
+        if not chunk:
+            continue
+        total_read += len(chunk)
+        if total_read > max_download_bytes:
+            return None
+        if len(chunk) >= max_bytes:
+            chunks.clear()
+            tail_chunk = chunk[-max_bytes:]
+            chunks.append(tail_chunk)
+            buffered_bytes = len(tail_chunk)
+            continue
+        chunks.append(chunk)
+        buffered_bytes += len(chunk)
+        while len(chunks) > 1 and buffered_bytes - len(chunks[0]) >= max_bytes:
+            buffered_bytes -= len(chunks.popleft())
+    if not chunks:
+        return ""
+    return b"".join(chunks)[-max_bytes:].decode("utf-8", errors="replace")
+
+
 class JenkinsClient:
     """Authenticate and list failed builds from a Jenkins view."""
 
@@ -241,6 +275,7 @@ class JenkinsClient:
             auth=(config.user, config.token),
             verify=config.verify_ssl,
             timeout=float(config.timeout),
+            follow_redirects=False,
         )
 
     def close(self) -> None:
@@ -272,6 +307,108 @@ class JenkinsClient:
         if path is None:
             logger.warning("Ignoring off-base Jenkins URL (same-origin required)")
         return path
+
+    def fetch_console_tail(
+        self,
+        build_url: str,
+        *,
+        max_bytes: int = 16_384,
+        max_download_bytes: int = 2_097_152,
+    ) -> str:
+        """Fetch trailing bytes of a build console log (same-origin, wire-bounded)."""
+        if max_bytes <= 0 or max_download_bytes <= 0:
+            return ""
+        effective_max_bytes = min(max_bytes, max_download_bytes)
+        api_path = self._relative_api_path(build_url)
+        if api_path is None:
+            return ""
+        build_path = (
+            "" if api_path == "api/json" else api_path.removesuffix("/api/json").rstrip("/")
+        )
+        if not build_path:
+            return ""
+
+        prog_path = f"{build_path}/logText/progressiveText"
+        try:
+            head = self._client.head(prog_path, follow_redirects=False)
+        except httpx.HTTPError as exc:
+            logger.warning(
+                "Jenkins console tail fetch failed for %s: %s",
+                prog_path,
+                type(exc).__name__,
+            )
+            return ""
+        if head.status_code == 200:
+            raw_size = (head.headers.get("X-Text-Size") or "").strip()
+            if raw_size.isascii() and raw_size.isdigit():
+                size = int(raw_size)
+                if size == 0:
+                    return ""
+                start = max(0, size - effective_max_bytes)
+                prog_cap = min(max_download_bytes, max(effective_max_bytes * 4, 65_536))
+                try:
+                    with self._client.stream(
+                        "GET",
+                        prog_path,
+                        params={"start": str(start)},
+                        headers={"Accept-Encoding": "identity"},
+                        follow_redirects=False,
+                    ) as resp:
+                        if resp.status_code != 200:
+                            return ""
+                        tail = _read_bounded_tail(
+                            resp,
+                            max_bytes=effective_max_bytes,
+                            max_download_bytes=prog_cap,
+                        )
+                except httpx.HTTPError as exc:
+                    logger.warning(
+                        "Jenkins console tail fetch failed for %s: %s",
+                        prog_path,
+                        type(exc).__name__,
+                    )
+                    return ""
+                if tail is None:
+                    logger.warning(
+                        "Jenkins progressiveText exceeded %d-byte cap for %s",
+                        prog_cap,
+                        prog_path,
+                    )
+                    return ""
+                return tail
+        elif head.status_code not in {404, 405, 501}:
+            return ""
+
+        console_path = f"{build_path}/consoleText"
+        try:
+            with self._client.stream(
+                "GET",
+                console_path,
+                headers={"Accept-Encoding": "identity"},
+                follow_redirects=False,
+            ) as resp:
+                if resp.status_code != 200:
+                    return ""
+                tail = _read_bounded_tail(
+                    resp,
+                    max_bytes=effective_max_bytes,
+                    max_download_bytes=max_download_bytes,
+                )
+        except httpx.HTTPError as exc:
+            logger.warning(
+                "Jenkins console tail fetch failed for %s: %s",
+                console_path,
+                type(exc).__name__,
+            )
+            return ""
+        if tail is None:
+            logger.warning(
+                "Jenkins consoleText exceeded %d-byte cap for %s",
+                max_download_bytes,
+                console_path,
+            )
+            return ""
+        return tail
 
     def list_view_jobs(self) -> list[dict[str, str]]:
         """Return ``{name, url}`` entries from the configured view."""

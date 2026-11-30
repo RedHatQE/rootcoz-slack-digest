@@ -11,8 +11,10 @@ pages. Jenkins and rootcoz result URLs usually come from the API response.
 
 **Optional Slack miss-check:** when `[jenkins.miss_check] enabled = true`, failed
 builds from a Jenkins view are reconciled before post (per-team via
-`JOB_METADATA.team` → `[jenkins.team_map]`). If rootcoz is down, Slack falls back
-to Jenkins-only rows. Credentials: `JENKINS_USER` / `JENKINS_TOKEN` (Secret);
+`JOB_METADATA.team` → `[jenkins.team_map]`). Missing builds whose Jenkins console
+tail shows a Jenkins/agent/remoting exception are labeled
+`missing (Jenkins exception)` in Slack. If rootcoz is down, Slack falls back to
+Jenkins-only rows. Credentials: `JENKINS_USER` / `JENKINS_TOKEN` (Secret);
 `JENKINS_URL` / `JENKINS_VERIFY_SSL` in ConfigMap. Examples use `REPLACE_*` only.
 
 On a configurable schedule (or on demand via CLI), it queries rootcoz for a date

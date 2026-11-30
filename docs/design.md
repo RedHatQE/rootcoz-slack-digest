@@ -41,8 +41,13 @@ When `[jenkins.miss_check] enabled = true`, before Slack post the digest may:
 4. Diff against the unfiltered rootcoz presence inventory (including
    `failure_count == 0`, so recorded builds are not flagged as false-positive
    misses); merge misses into the **same** Slack digest table with
-   rootcoz=`missing` (Job / Bundle / reviewed / rootcoz). Jenkins miss rows
-   (before `max_miss_rows` capping) and fallback rows apply
+   rootcoz=`missing` (Job / Bundle / reviewed / rootcoz). For displayed miss
+   rows, the digest inspects the Jenkins build console tail (same-origin,
+   bounded) and renders `missing (Jenkins exception)` in the `rootcoz` column
+   when the build terminated due to a Jenkins/agent/remoting/JVM exception
+   (e.g. `AgentOfflineException`, `FlowInterruptedException`, remoting
+   `IOException`, `OutOfMemoryError`). Jenkins miss rows (before
+   `max_miss_rows` capping) and fallback rows apply
    `digest.exclude_job_patterns` and `digest.exclude_versions` (excluded builds
    do not emit unmapped-team warnings) and remain governed by `build_results`
    (never `SUCCESS`)

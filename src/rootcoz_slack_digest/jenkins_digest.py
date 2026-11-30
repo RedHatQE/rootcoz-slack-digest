@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 
 from rootcoz_slack_digest.digest_result import TargetResult
 from rootcoz_slack_digest.jenkins_client import JenkinsBuildRef, JenkinsClient
 from rootcoz_slack_digest.jenkins_miss_check import (
+    JENKINS_EXCEPTION_REASON,
     builds_for_team,
+    detect_jenkins_exception,
     jenkins_build_to_job_row,
     unmapped_builds,
 )
@@ -65,25 +69,34 @@ def filter_rows(rows: list[JobRow], cfg: AppConfig) -> list[JobRow]:
     ]
 
 
+@contextmanager
+def open_jenkins_client(
+    cfg: AppConfig,
+    jenkins_client: JenkinsClient | None,
+) -> Iterator[JenkinsClient]:
+    """Yield an injected Jenkins client or manage a newly created one."""
+    if jenkins_client is not None:
+        yield jenkins_client
+        return
+    client = JenkinsClient(cfg.jenkins)
+    try:
+        yield client
+    finally:
+        client.close()
+
+
 def fetch_jenkins_builds(
     cfg: AppConfig,
     window: WeekWindow,
     jenkins_client: JenkinsClient | None,
 ) -> list[JenkinsBuildRef] | None:
     """Fetch Jenkins builds for miss-check / fallback. ``None`` means Jenkins failed."""
-    own = False
-    client = jenkins_client
     try:
-        if client is None:
-            client = JenkinsClient(cfg.jenkins)
-            own = True
-        return client.fetch_builds_in_window(window)
+        with open_jenkins_client(cfg, jenkins_client) as client:
+            return client.fetch_builds_in_window(window)
     except Exception:
         logger.exception("Jenkins miss-check / fallback failed")
         return None
-    finally:
-        if own and client is not None:
-            client.close()
 
 
 def annotate_slack_with_misses(
@@ -94,6 +107,7 @@ def annotate_slack_with_misses(
     cfg: AppConfig,
     window: WeekWindow,
     resolver: UsergroupResolver | None,
+    console_tail_fetcher: Callable[[str], str] | None = None,
 ) -> list[TargetResult]:
     """Merge per-team Jenkins misses into the main digest table (rootcoz=missing)."""
     mc = cfg.jenkins.miss_check
@@ -107,6 +121,7 @@ def annotate_slack_with_misses(
         if not _is_excluded(b.job_name, b.version, cfg, excluded_versions=excluded_versions)
     ]
     unmapped_note = format_unmapped_teams_text([b.team_display for b in visible_unmapped])
+    console_cache: dict[str, str] = {}
     updated: list[TargetResult] = []
     unmapped_attached = False
     for tr in target_results:
@@ -120,6 +135,27 @@ def annotate_slack_with_misses(
             [jenkins_build_to_job_row(b, tier=tier, rootcoz_missing=True) for b in team_misses],
             cfg,
         )[: mc.max_miss_rows]
+        if miss_rows and console_tail_fetcher is not None:
+            annotated_misses: list[JobRow] = []
+            for row in miss_rows:
+                if row.jenkins_url:
+                    url = row.jenkins_url
+                    if url not in console_cache:
+                        try:
+                            console_cache[url] = console_tail_fetcher(url)
+                        except Exception as exc:
+                            logger.warning(
+                                "Jenkins console tail fetch failed for %s: %s",
+                                row.job_name,
+                                type(exc).__name__,
+                            )
+                            console_cache[url] = ""
+                    if detect_jenkins_exception(console_cache[url]):
+                        row = row.model_copy(
+                            update={"rootcoz_missing_reason": JENKINS_EXCEPTION_REASON}
+                        )
+                annotated_misses.append(row)
+            miss_rows = annotated_misses
         payload = tr.payload
         rows = tr.rows
         total_jobs = tr.total_jobs
