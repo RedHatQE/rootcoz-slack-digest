@@ -4,8 +4,10 @@ Slack (and optional email) digest of [rootcoz](https://github.com/myk-org/rootco
 failures and review progress for CNV QE teams.
 
 **Data source:** rootcoz HTTP API (`GET /api/dashboard/filtered` with Bearer
-auth). This tool does **not** use or link to HTML coverage/rootcause summary pages.
-Jenkins and rootcoz result URLs usually come from the API response.
+auth). Digest tables and celebration counts include only rootcoz jobs with failed
+tests (`failure_count > 0`), excluding passing (`SUCCESS`) jobs recorded in
+rootcoz. This tool does **not** use or link to HTML coverage/rootcause summary
+pages. Jenkins and rootcoz result URLs usually come from the API response.
 
 **Optional Slack miss-check:** when `[jenkins.miss_check] enabled = true`, failed
 builds from a Jenkins view are reconciled before post (per-team via
@@ -85,10 +87,12 @@ Team routing is via `TARGETS`, not `[digest]` config.
 #     "email": {"recipients": ["team@example.com"], "cc": []}}]
 ```
 
-Each entry posts a team-filtered digest — rows are matched by `row.team == target.team`.
+Each entry posts a team-filtered digest — rows are matched by `row.team == target.team`,
+including only rootcoz jobs with failed tests (`failure_count > 0`; passing `SUCCESS`
+jobs recorded in rootcoz are excluded from digest tables and celebration counts).
 When a team has zero unreviewed failures, a **celebration** message is posted instead:
-- **Zero failures this week** — no failures at all for that team
-- **All N failures reviewed** — failures existed but all were reviewed
+- **Zero failures this week** — no failed rootcoz jobs (`failure_count > 0`) for that team
+- **All N failures reviewed** — failed rootcoz jobs existed and all were reviewed
 Celebration templates (`celebration_no_failures_template`,
 `celebration_reviewed_template`) are configurable under `[message]`.
 Team strings must exactly match rootcoz job metadata.

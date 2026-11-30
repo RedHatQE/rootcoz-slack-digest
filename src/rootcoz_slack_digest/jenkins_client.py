@@ -84,13 +84,17 @@ def _canonical_host(url_or_host: str) -> str:
     if not host:
         return ""
     try:
-        port = parsed.port
+        parsed_port: int | None = parsed.port
     except ValueError:
         return ""
     scheme = (parsed.scheme or "https").lower()
-    if port is None or (scheme == "https" and port == 443) or (scheme == "http" and port == 80):
+    if (
+        parsed_port is None
+        or (scheme == "https" and parsed_port == 443)
+        or (scheme == "http" and parsed_port == 80)
+    ):
         return host
-    return f"{host}:{port}"
+    return f"{host}:{parsed_port}"
 
 
 def extract_rootcoz_url(
@@ -472,6 +476,8 @@ class JenkinsClient:
             if not self._result_allowed(result, results):
                 continue
             ts = build.get("timestamp")
+            if ts is None:
+                continue
             try:
                 ts_i = int(ts)
             except TypeError, ValueError:
@@ -516,6 +522,8 @@ class JenkinsClient:
                 continue
             for build in builds:
                 number = build.get("number")
+                if number is None:
+                    continue
                 try:
                     build_number = int(number)
                 except TypeError, ValueError:

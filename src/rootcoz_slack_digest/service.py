@@ -221,7 +221,7 @@ def run_digest(
     try:
         if rows is not None:
             for target in resolved_targets:
-                target_rows = [r for r in rows if r.team == target.team]
+                target_rows = [r for r in rows if r.team == target.team and r.failure_count > 0]
                 all_rows.extend(target_rows)
                 target_results.extend(
                     _target_results_for_rows(
@@ -263,6 +263,7 @@ def run_digest(
                         break
                     raise
                 target_rows = filter_rows(target_rows, cfg)
+                target_rows = [r for r in target_rows if r.failure_count > 0]
                 all_rows.extend(target_rows)
                 logger.info(
                     "Target %s: %d rows for team %r",
@@ -336,8 +337,9 @@ def run_digest(
             if client is not None:
                 try:
                     # Presence inventory must not apply digest display filters
-                    # (exclude_versions / exclude_labels / include_tags) or jobs
-                    # that exist in rootcoz are false-positive misses.
+                    # (exclude_versions / exclude_labels / include_tags) or
+                    # failure_count filtering, or builds recorded in rootcoz are
+                    # false-positive misses.
                     inventory_rows = client.fetch_all_jobs(
                         window,
                         labels=miss_cfg.scopes or None,
@@ -522,6 +524,7 @@ def _target_results_for_rows(
                 include_tags=cfg.digest.include_tags or None,
             )
             all_jobs = filter_rows(all_jobs, cfg)
+            all_jobs = [r for r in all_jobs if r.failure_count > 0]
         total_jobs = len(all_jobs)
 
         mention = ""

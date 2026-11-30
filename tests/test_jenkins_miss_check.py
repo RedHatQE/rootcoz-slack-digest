@@ -394,7 +394,7 @@ def test_miss_rows_merged_into_same_table_per_team() -> None:
             )
         ],
         usergroup_resolver=StaticUsergroupResolver({"g": "S1"}),
-        rootcoz_client=FakeRootcozClient(unreviewed=rootcoz_rows, all_jobs=rootcoz_rows),
+        rootcoz_client=FakeRootcozClient(unreviewed=rootcoz_rows, all_jobs=rootcoz_rows),  # type: ignore[arg-type]
         jenkins_client=jenkins,  # type: ignore[arg-type]
     )
     assert "Missing from rootcoz" not in str(result.payload)
@@ -446,7 +446,7 @@ def test_jenkins_down_adds_comment_still_digest() -> None:
         date_to=date(2026, 8, 2),
         targets=[Target(team="virt-node", slack=SlackTargetConfig(channel="C1", usergroup="g"))],
         usergroup_resolver=StaticUsergroupResolver({"g": "S1"}),
-        rootcoz_client=FakeRootcozClient(unreviewed=rows, all_jobs=rows),
+        rootcoz_client=FakeRootcozClient(unreviewed=rows, all_jobs=rows),  # type: ignore[arg-type]
         jenkins_client=_FakeJenkins(fail=True),  # type: ignore[arg-type]
     )
     blob = str(result.payload)
@@ -463,7 +463,7 @@ def test_both_down_posts_comment() -> None:
         date_to=date(2026, 8, 2),
         targets=[Target(team="virt-node", slack=SlackTargetConfig(channel="C1", usergroup="g"))],
         usergroup_resolver=StaticUsergroupResolver({"g": "S1"}),
-        rootcoz_client=_RaisingRootcoz(),
+        rootcoz_client=_RaisingRootcoz(),  # type: ignore[arg-type]
         jenkins_client=_FakeJenkins(fail=True),  # type: ignore[arg-type]
     )
     assert COMMENT_BOTH_DOWN in str(result.payload)
@@ -484,9 +484,7 @@ def test_celebration_fetch_all_jobs_failure_triggers_jenkins_fallback() -> None:
             raise httpx.ConnectError(msg)
 
     cfg = _cfg_miss_enabled()
-    jenkins = _FakeJenkins(
-        [_build(name="gate-job", number=9, team="virt-node", rootcoz_url="")]
-    )
+    jenkins = _FakeJenkins([_build(name="gate-job", number=9, team="virt-node", rootcoz_url="")])
     result = run_digest(
         cfg,
         dry_run=True,
@@ -494,7 +492,7 @@ def test_celebration_fetch_all_jobs_failure_triggers_jenkins_fallback() -> None:
         date_to=date(2026, 8, 2),
         targets=[Target(team="virt-node", slack=SlackTargetConfig(channel="C1", usergroup="g"))],
         usergroup_resolver=StaticUsergroupResolver({"g": "S1"}),
-        rootcoz_client=_FailAllJobs(),
+        rootcoz_client=_FailAllJobs(),  # type: ignore[arg-type]
         jenkins_client=jenkins,  # type: ignore[arg-type]
     )
     assert "gate-job" in str(result.payload)
@@ -517,7 +515,7 @@ def test_celebration_fetch_all_jobs_failure_triggers_jenkins_fallback() -> None:
         date_to=date(2026, 8, 2),
         targets=[Target(team="virt-node", slack=SlackTargetConfig(channel="C1", usergroup="g"))],
         usergroup_resolver=StaticUsergroupResolver({"g": "S1"}),
-        rootcoz_client=_RaisingRootcoz(),
+        rootcoz_client=_RaisingRootcoz(),  # type: ignore[arg-type]
         jenkins_client=jenkins,  # type: ignore[arg-type]
     )
     blob = str(result.payload)
@@ -574,7 +572,7 @@ def test_celebration_jobs_kept_when_merging_misses() -> None:
             )
         ],
         usergroup_resolver=StaticUsergroupResolver({"g": "S1"}),
-        rootcoz_client=FakeRootcozClient(unreviewed=[], all_jobs=reviewed),
+        rootcoz_client=FakeRootcozClient(unreviewed=[], all_jobs=reviewed),  # type: ignore[arg-type]
         jenkins_client=jenkins,  # type: ignore[arg-type]
     )
     names = [r.job_name for r in result.rows]
@@ -684,3 +682,101 @@ def test_jenkins_fallback_applies_exclude_job_patterns() -> None:
     names = [r.job_name for r in results[0].rows]
     assert names == ["bar-gating"]
     assert [r.job_name for r in all_rows] == ["bar-gating"]
+
+
+def test_zero_failure_celebration_jobs_do_not_leak_into_miss_merged_table() -> None:
+    """Zero-failure jobs in all_jobs must not leak into a Jenkins-miss merged table."""
+    cfg = _cfg_miss_enabled()
+    passing_job = JobRow(
+        job_id="p1",
+        job_name="passing-gating-job",
+        team="virt-node",
+        tier="gating",
+        failure_count=0,
+        reviewed_count=0,
+        build_number=10,
+        jenkins_url="https://jenkins.example/job/passing-gating-job/10/",
+        rootcoz_url="https://rootcoz.example/results/p1",
+    )
+    jenkins = _FakeJenkins(
+        [
+            _build(
+                name="missing-failed-job",
+                number=9,
+                team="virt-node",
+                bundle="v4.20.0",
+            )
+        ]
+    )
+    result = run_digest(
+        cfg,
+        dry_run=True,
+        date_from=date(2026, 7, 27),
+        date_to=date(2026, 8, 2),
+        targets=[
+            Target(
+                team="virt-node",
+                slack=SlackTargetConfig(channel="C1", usergroup="g"),
+            )
+        ],
+        usergroup_resolver=StaticUsergroupResolver({"g": "S1"}),
+        rootcoz_client=FakeRootcozClient(unreviewed=[], all_jobs=[passing_job]),  # type: ignore[arg-type]
+        jenkins_client=jenkins,  # type: ignore[arg-type]
+    )
+
+    assert [r.job_name for r in result.rows] == ["missing-failed-job"]
+    assert result.rows[0].rootcoz_missing is True
+    assert result.target_results[0].total_jobs == 0
+    assert result.target_results[0].celebration_jobs == []
+
+    payload = result.payload
+    assert isinstance(payload, list)
+    tables = [b for b in payload if b.get("type") == "table"]
+    assert len(tables) == 1
+    table_rows = tables[0]["rows"]
+    assert isinstance(table_rows, list)
+    assert len(table_rows) == 2
+    blob = str(payload)
+    assert "missing-failed-job" in blob
+    assert "passing-gating-job" not in blob
+
+
+def test_zero_failure_inventory_row_suppresses_jenkins_miss() -> None:
+    """A zero-failure row from fetch_all_jobs still suppresses a matching Jenkins miss."""
+    cfg = _cfg_miss_enabled()
+    passing_inventory = JobRow(
+        job_id="inv1",
+        job_name="job-a-gating",
+        team="virt-node",
+        tier="gating",
+        failure_count=0,
+        reviewed_count=0,
+        build_number=7,
+        jenkins_url="https://jenkins.example/job/job-a-gating/7/",
+        rootcoz_url="https://rootcoz.example/results/inv1",
+    )
+    jenkins = _FakeJenkins([_build(name="job-a-gating", number=7, team="virt-node")])
+    result = run_digest(
+        cfg,
+        dry_run=True,
+        date_from=date(2026, 7, 27),
+        date_to=date(2026, 8, 2),
+        targets=[
+            Target(
+                team="virt-node",
+                slack=SlackTargetConfig(channel="C1", usergroup="g"),
+            )
+        ],
+        usergroup_resolver=StaticUsergroupResolver({"g": "S1"}),
+        rootcoz_client=FakeRootcozClient(unreviewed=[], all_jobs=[passing_inventory]),  # type: ignore[arg-type]
+        jenkins_client=jenkins,  # type: ignore[arg-type]
+    )
+
+    assert result.rows == []
+    assert result.all_rows == []
+    assert result.target_results[0].total_jobs == 0
+    assert result.target_results[0].celebration_jobs == []
+    blob = str(result.payload)
+    assert "Zero" in blob
+    assert "job-a-gating" not in blob
+    assert "missing" not in blob.lower()
