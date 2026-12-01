@@ -34,6 +34,14 @@ def _link(label: str, url: str) -> str:
     return f"<{safe_url}|{safe_label}>"
 
 
+def _missing_rootcoz_label(row: JobRow, *, verbose: bool = False) -> str:
+    """Render the rootcoz-missing text, appending reason when present."""
+    base = "missing from rootcoz" if verbose else "missing"
+    if row.rootcoz_missing_reason:
+        return f"{base} ({row.rootcoz_missing_reason})"
+    return base
+
+
 def _column_value(row: JobRow, column: DigestColumn, *, mrkdwn: bool) -> str:
     """Render one cell for a job row."""
     if column is DigestColumn.JOB_NAME:
@@ -60,7 +68,7 @@ def _column_value(row: JobRow, column: DigestColumn, *, mrkdwn: bool) -> str:
         return _link("Jenkins", row.jenkins_url) if mrkdwn else row.jenkins_url
     if column is DigestColumn.ROOTCOZ:
         if row.rootcoz_missing:
-            return "missing"
+            return _missing_rootcoz_label(row)
         if not row.rootcoz_url:
             return "-"
         return _link("rootcoz", row.rootcoz_url) if mrkdwn else row.rootcoz_url
@@ -191,7 +199,7 @@ def _format_grouped_by_tier(
 
             bundle_part = f" [{row.bundle}]" if row.bundle else ""
             if row.rootcoz_missing:
-                reviewed = "missing from rootcoz"
+                reviewed = _missing_rootcoz_label(row, verbose=True)
             else:
                 reviewed = f"{row.reviewed_count}/{row.failure_count} reviewed"
             parts = [f"• {name_part}{bundle_part} {reviewed}"]
@@ -257,7 +265,7 @@ def _data_cell(row: JobRow, column: DigestColumn) -> dict[str, object]:
         return {"type": "raw_text", "text": "-"}
     if column is DigestColumn.ROOTCOZ:
         if row.rootcoz_missing:
-            return {"type": "raw_text", "text": "missing"}
+            return {"type": "raw_text", "text": _missing_rootcoz_label(row)}
         if row.rootcoz_url:
             return _link_cell(row.rootcoz_url, "view")
         return {"type": "raw_text", "text": "-"}

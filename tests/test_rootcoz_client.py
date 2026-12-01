@@ -4,6 +4,7 @@ from datetime import date
 from typing import Any
 
 import httpx
+import pytest
 
 from rootcoz_slack_digest.models import RootcozConfig, WeekWindow
 from rootcoz_slack_digest.rootcoz_client import RootcozClient
@@ -259,3 +260,94 @@ def test_fetch_job_rows_include_tags() -> None:
 
     assert [r.job_id for r in rows] == ["j1"]
     assert rows[0].bundle == "v4.22.6.rhel9-9"
+
+
+@pytest.mark.parametrize("labels", [None, ["gating"], ["gating", "release-checklist"]])
+def test_fetch_job_rows_excludes_zero_failure_jobs(labels: list[str] | None) -> None:
+    captured_labels: list[list[str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured_labels.append(request.url.params.get_list("label"))
+        return httpx.Response(
+            200,
+            json=[
+                {
+                    "job_id": "j-fail",
+                    "job_name": "failing-job",
+                    "metadata": {"team": "network", "version": "4.22", "labels": ["gating"]},
+                    "failure_count": 2,
+                    "reviewed_count": 0,
+                },
+                {
+                    "job_id": "j-zero",
+                    "job_name": "passing-job",
+                    "metadata": {"team": "network", "version": "4.22", "labels": ["gating"]},
+                    "failure_count": 0,
+                    "reviewed_count": 0,
+                },
+                {
+                    "job_id": "j-missing",
+                    "job_name": "missing-failure-count-job",
+                    "metadata": {"team": "network", "version": "4.22", "labels": ["gating"]},
+                    "reviewed_count": 0,
+                },
+                {
+                    "job_id": "j-neg",
+                    "job_name": "negative-failure-count-job",
+                    "metadata": {"team": "network", "version": "4.22", "labels": ["gating"]},
+                    "failure_count": -1,
+                    "reviewed_count": 0,
+                },
+            ],
+        )
+
+    transport = httpx.MockTransport(handler)
+    http = httpx.Client(transport=transport, base_url="https://rootcoz.example")
+    cfg = RootcozConfig(url="https://rootcoz.example", api_key="test-key")
+    window: WeekWindow = week_from_dates(date(2026, 7, 26), date(2026, 8, 1))
+
+    with RootcozClient(cfg, client=http) as client:
+        rows = client.fetch_job_rows(window, team="network", labels=labels)
+
+    assert captured_labels == ([[lbl] for lbl in labels] if labels else [[]])
+    assert [r.job_id for r in rows] == ["j-fail"]
+    assert rows[0].failure_count == 2
+
+
+@pytest.mark.parametrize("labels", [None, ["gating"], ["gating", "release-checklist"]])
+def test_fetch_all_jobs_keeps_zero_failure_jobs(labels: list[str] | None) -> None:
+    captured_labels: list[list[str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured_labels.append(request.url.params.get_list("label"))
+        return httpx.Response(
+            200,
+            json=[
+                {
+                    "job_id": "j-fail",
+                    "job_name": "failing-job",
+                    "metadata": {"team": "network", "version": "4.22", "labels": ["gating"]},
+                    "failure_count": 2,
+                    "reviewed_count": 1,
+                },
+                {
+                    "job_id": "j-zero",
+                    "job_name": "passing-job",
+                    "metadata": {"team": "network", "version": "4.22", "labels": ["gating"]},
+                    "failure_count": 0,
+                    "reviewed_count": 0,
+                },
+            ],
+        )
+
+    transport = httpx.MockTransport(handler)
+    http = httpx.Client(transport=transport, base_url="https://rootcoz.example")
+    cfg = RootcozConfig(url="https://rootcoz.example", api_key="test-key")
+    window: WeekWindow = week_from_dates(date(2026, 7, 26), date(2026, 8, 1))
+
+    with RootcozClient(cfg, client=http) as client:
+        rows = client.fetch_all_jobs(window, team="network", labels=labels)
+
+    assert captured_labels == ([[lbl] for lbl in labels] if labels else [[]])
+    assert [r.job_id for r in rows] == ["j-fail", "j-zero"]
+    assert [r.failure_count for r in rows] == [2, 0]

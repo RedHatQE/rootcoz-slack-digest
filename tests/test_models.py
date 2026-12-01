@@ -6,6 +6,7 @@ import pytest
 from pydantic import ValidationError
 
 from rootcoz_slack_digest.models import (
+    DigestConfig,
     EmailTargetConfig,
     FieldMapConfig,
     MessageConfig,
@@ -65,3 +66,11 @@ def test_message_and_field_map_configurable_defaults() -> None:
     assert "{excluded_versions}" in msg.celebration_no_failures_template
     assert msg.email_subject_template.startswith("rootcoz")
     assert FieldMapConfig().bundle_pattern == r"v\d+\.\d+\."
+
+
+def test_digest_config_normalizes_exclude_versions() -> None:
+    assert DigestConfig(exclude_versions=[" 4.99 ", "", "   ", "5.99"]).exclude_versions == [
+        "4.99",
+        "5.99",
+    ]
+    assert DigestConfig(exclude_versions=["", "  "]).exclude_versions == []

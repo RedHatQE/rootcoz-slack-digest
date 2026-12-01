@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 
 from rootcoz_slack_digest.digest_result import TargetResult
 from rootcoz_slack_digest.jenkins_client import JenkinsBuildRef, JenkinsClient
 from rootcoz_slack_digest.jenkins_miss_check import (
+    JENKINS_EXCEPTION_REASON,
     builds_for_team,
+    detect_jenkins_exception,
     jenkins_build_to_job_row,
     unmapped_builds,
 )
@@ -31,12 +35,54 @@ def scope_tier(cfg: AppConfig) -> str:
     return scopes[0] if scopes else "gating"
 
 
-def filter_rows(rows: list[JobRow], cfg: AppConfig) -> list[JobRow]:
-    """Apply client-side exclude_job_patterns."""
-    if not cfg.digest.exclude_job_patterns:
-        return rows
+def _normalized_excluded_versions(cfg: AppConfig) -> set[str]:
+    return {v.strip() for v in cfg.digest.exclude_versions if v.strip()}
+
+
+def _is_excluded(
+    job_name: str,
+    version: str,
+    cfg: AppConfig,
+    *,
+    excluded_versions: set[str] | None = None,
+) -> bool:
+    """Return True if a job/build matches exclude_job_patterns or exclude_versions."""
     patterns = cfg.digest.exclude_job_patterns
-    return [r for r in rows if not any(pat in r.job_name for pat in patterns)]
+    if patterns and any(pat in job_name for pat in patterns):
+        return True
+    versions = (
+        _normalized_excluded_versions(cfg) if excluded_versions is None else excluded_versions
+    )
+    return bool(versions) and version.strip() in versions
+
+
+def filter_rows(rows: list[JobRow], cfg: AppConfig) -> list[JobRow]:
+    """Apply client-side exclude_job_patterns and exclude_versions."""
+    patterns = cfg.digest.exclude_job_patterns
+    excluded_versions = _normalized_excluded_versions(cfg)
+    if not patterns and not excluded_versions:
+        return rows
+    return [
+        r
+        for r in rows
+        if not _is_excluded(r.job_name, r.version, cfg, excluded_versions=excluded_versions)
+    ]
+
+
+@contextmanager
+def open_jenkins_client(
+    cfg: AppConfig,
+    jenkins_client: JenkinsClient | None,
+) -> Iterator[JenkinsClient]:
+    """Yield an injected Jenkins client or manage a newly created one."""
+    if jenkins_client is not None:
+        yield jenkins_client
+        return
+    client = JenkinsClient(cfg.jenkins)
+    try:
+        yield client
+    finally:
+        client.close()
 
 
 def fetch_jenkins_builds(
@@ -45,19 +91,12 @@ def fetch_jenkins_builds(
     jenkins_client: JenkinsClient | None,
 ) -> list[JenkinsBuildRef] | None:
     """Fetch Jenkins builds for miss-check / fallback. ``None`` means Jenkins failed."""
-    own = False
-    client = jenkins_client
     try:
-        if client is None:
-            client = JenkinsClient(cfg.jenkins)
-            own = True
-        return client.fetch_builds_in_window(window)
+        with open_jenkins_client(cfg, jenkins_client) as client:
+            return client.fetch_builds_in_window(window)
     except Exception:
         logger.exception("Jenkins miss-check / fallback failed")
         return None
-    finally:
-        if own and client is not None:
-            client.close()
 
 
 def annotate_slack_with_misses(
@@ -68,13 +107,21 @@ def annotate_slack_with_misses(
     cfg: AppConfig,
     window: WeekWindow,
     resolver: UsergroupResolver | None,
+    console_tail_fetcher: Callable[[str], str] | None = None,
 ) -> list[TargetResult]:
     """Merge per-team Jenkins misses into the main digest table (rootcoz=missing)."""
     mc = cfg.jenkins.miss_check
     if not mc.attach_to_slack:
         return target_results
     tier = scope_tier(cfg)
-    unmapped_note = format_unmapped_teams_text([b.team_display for b in unmapped])
+    excluded_versions = _normalized_excluded_versions(cfg)
+    visible_unmapped = [
+        b
+        for b in unmapped
+        if not _is_excluded(b.job_name, b.version, cfg, excluded_versions=excluded_versions)
+    ]
+    unmapped_note = format_unmapped_teams_text([b.team_display for b in visible_unmapped])
+    console_cache: dict[str, str] = {}
     updated: list[TargetResult] = []
     unmapped_attached = False
     for tr in target_results:
@@ -82,12 +129,33 @@ def annotate_slack_with_misses(
             updated.append(tr)
             continue
         team_misses = builds_for_team(misses, tr.target.team)
-        # Filter excluded patterns before capping so max_miss_rows applies to
-        # rows that would actually be shown.
+        # Filter excluded patterns/versions before capping so max_miss_rows
+        # applies to rows that would actually be shown.
         miss_rows = filter_rows(
             [jenkins_build_to_job_row(b, tier=tier, rootcoz_missing=True) for b in team_misses],
             cfg,
         )[: mc.max_miss_rows]
+        if miss_rows and console_tail_fetcher is not None:
+            annotated_misses: list[JobRow] = []
+            for row in miss_rows:
+                if row.jenkins_url:
+                    url = row.jenkins_url
+                    if url not in console_cache:
+                        try:
+                            console_cache[url] = console_tail_fetcher(url)
+                        except Exception as exc:
+                            logger.warning(
+                                "Jenkins console tail fetch failed for %s: %s",
+                                row.job_name,
+                                type(exc).__name__,
+                            )
+                            console_cache[url] = ""
+                    if detect_jenkins_exception(console_cache[url]):
+                        row = row.model_copy(
+                            update={"rootcoz_missing_reason": JENKINS_EXCEPTION_REASON}
+                        )
+                annotated_misses.append(row)
+            miss_rows = annotated_misses
         payload = tr.payload
         rows = tr.rows
         total_jobs = tr.total_jobs
@@ -174,7 +242,13 @@ def build_jenkins_fallback_targets(
     tier = scope_tier(cfg)
     all_rows: list[JobRow] = []
     results: list[TargetResult] = []
-    unmapped_note = format_unmapped_teams_text([b.team_display for b in unmapped_builds(builds)])
+    excluded_versions = _normalized_excluded_versions(cfg)
+    visible_unmapped = [
+        b
+        for b in unmapped_builds(builds)
+        if not _is_excluded(b.job_name, b.version, cfg, excluded_versions=excluded_versions)
+    ]
+    unmapped_note = format_unmapped_teams_text([b.team_display for b in visible_unmapped])
     for target in targets:
         team_builds = builds_for_team(builds, target.team)
         rows = [
@@ -210,6 +284,11 @@ def build_jenkins_fallback_targets(
                 if cfg.jenkins.miss_check.scopes
                 else "gating"
             )
+            excl_display = (
+                f" (excl. {', '.join(cfg.digest.exclude_versions)})"
+                if cfg.digest.exclude_versions
+                else ""
+            )
             text = _safe_format(
                 cfg.message.celebration_no_failures_template,
                 "celebration_no_failures",
@@ -219,7 +298,7 @@ def build_jenkins_fallback_targets(
                 team=target.team,
                 total_jobs="0",
                 lanes=tier_display,
-                excluded_versions="",
+                excluded_versions=excl_display,
             )
             if cfg.message.format is MessageFormat.BLOCKS:
                 payload = [{"type": "section", "text": {"type": "mrkdwn", "text": text}}]

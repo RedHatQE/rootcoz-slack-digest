@@ -8,6 +8,7 @@ import pytest
 from fakes import FakeRootcozClient, StaticUsergroupResolver
 from rootcoz_slack_digest.models import (
     AppConfig,
+    DigestConfig,
     EmailConfig,
     EmailTargetConfig,
     JobRow,
@@ -144,6 +145,8 @@ def test_run_digest_celebration_includes_rootcoz_links() -> None:
             job_id="j1",
             job_name="tier2-network-a",
             team="network",
+            failure_count=2,
+            reviewed_count=2,
             rootcoz_url="https://rootcoz.example/results/j1",
             bundle="v4.22.6.rhel9-9",
         ),
@@ -151,6 +154,8 @@ def test_run_digest_celebration_includes_rootcoz_links() -> None:
             job_id="j2",
             job_name="tier2-network-b",
             team="network",
+            failure_count=1,
+            reviewed_count=1,
             rootcoz_url="https://rootcoz.example/results/j2",
         ),
     ]
@@ -185,6 +190,8 @@ def test_run_digest_email_celebration_includes_job_links() -> None:
             job_id="j1",
             job_name="tier2-network",
             team="network",
+            failure_count=1,
+            reviewed_count=1,
             rootcoz_url="https://rootcoz.example/results/j1",
             bundle="v4.22.6.rhel9-9",
         )
@@ -279,3 +286,323 @@ def test_load_example_has_no_html_summary_url() -> None:
     assert cfg.rootcoz.field_map.team == "metadata.team"
     assert "gating" in cfg.rootcoz.tier_labels.labels
     assert cfg.email.enabled is False
+
+
+class _FakeSlack:
+    def __init__(self) -> None:
+        self.posted: list[dict[str, object]] = []
+
+    def post(
+        self,
+        payload: list[dict[str, object]] | str,
+        *,
+        channel: str | None = None,
+    ) -> None:
+        self.posted.append({"payload": payload, "channel": channel})
+
+
+class _FakeEmail:
+    def __init__(self) -> None:
+        self.sent: list[dict[str, object]] = []
+
+    def send(self, **kwargs: object) -> None:
+        self.sent.append(kwargs)
+
+
+def _slack_and_email_target(team: str = "network") -> Target:
+    return Target(
+        team=team,
+        slack=SlackTargetConfig(channel="Cnetwork", usergroup="network-qe"),
+        email=EmailTargetConfig(recipients=["net@example.com"]),
+    )
+
+
+def test_run_digest_excludes_zero_failure_jobs_injected_rows() -> None:
+    cfg = AppConfig(email=EmailConfig(enabled=True))
+    rows = [
+        JobRow(
+            job_id="j-fail",
+            job_name="tier2-network-failing",
+            tier="gating",
+            team="network",
+            failure_count=3,
+            reviewed_count=1,
+            jenkins_url="https://jenkins.example/job/tier2-network-failing/9/",
+            rootcoz_url="https://rootcoz.example/results/j-fail",
+        ),
+        JobRow(
+            job_id="j-zero",
+            job_name="tier2-network-passing",
+            tier="gating",
+            team="network",
+            failure_count=0,
+            reviewed_count=0,
+            jenkins_url="https://jenkins.example/job/tier2-network-passing/10/",
+            rootcoz_url="https://rootcoz.example/results/j-zero",
+        ),
+        JobRow(
+            job_id="j-neg",
+            job_name="tier2-network-negative",
+            tier="gating",
+            team="network",
+            failure_count=-1,
+            reviewed_count=0,
+            jenkins_url="https://jenkins.example/job/tier2-network-negative/11/",
+            rootcoz_url="https://rootcoz.example/results/j-neg",
+        ),
+    ]
+    fake_slack = _FakeSlack()
+    fake_email = _FakeEmail()
+    result = run_digest(
+        cfg,
+        dry_run=False,
+        date_from=date(2026, 7, 27),
+        date_to=date(2026, 8, 2),
+        rows=rows,
+        targets=[_slack_and_email_target()],
+        usergroup_resolver=StaticUsergroupResolver({"network-qe": "S42"}),
+        slack_client=fake_slack,  # type: ignore[arg-type]
+        email_client=fake_email,  # type: ignore[arg-type]
+    )
+
+    assert [r.job_id for r in result.rows] == ["j-fail"]
+    assert [r.job_id for r in result.all_rows] == ["j-fail"]
+    assert all(r.failure_count > 0 for r in result.rows)
+    assert all(r.failure_count > 0 for r in result.all_rows)
+
+    assert isinstance(result.payload, list)
+    slack_blob = str(result.payload)
+    assert "tier2-network-failing" in slack_blob
+    assert "tier2-network-passing" not in slack_blob
+    assert "tier2-network-negative" not in slack_blob
+
+    html_body = str(fake_email.sent[0]["html_body"])
+    assert "tier2-network-failing" in html_body
+    assert "tier2-network-passing" not in html_body
+    assert "tier2-network-negative" not in html_body
+
+
+def test_run_digest_excludes_zero_failure_jobs_live_client() -> None:
+    cfg = AppConfig(email=EmailConfig(enabled=True))
+    failing = JobRow(
+        job_id="j-fail",
+        job_name="tier2-network-failing",
+        tier="gating",
+        team="network",
+        failure_count=2,
+        reviewed_count=0,
+        jenkins_url="https://jenkins.example/job/tier2-network-failing/9/",
+        rootcoz_url="https://rootcoz.example/results/j-fail",
+    )
+    passing = JobRow(
+        job_id="j-zero",
+        job_name="tier2-network-passing",
+        tier="gating",
+        team="network",
+        failure_count=0,
+        reviewed_count=0,
+        jenkins_url="https://jenkins.example/job/tier2-network-passing/10/",
+        rootcoz_url="https://rootcoz.example/results/j-zero",
+    )
+    fake_slack = _FakeSlack()
+    fake_email = _FakeEmail()
+    result = run_digest(
+        cfg,
+        dry_run=False,
+        date_from=date(2026, 7, 27),
+        date_to=date(2026, 8, 2),
+        targets=[_slack_and_email_target()],
+        usergroup_resolver=StaticUsergroupResolver({"network-qe": "S42"}),
+        rootcoz_client=FakeRootcozClient(unreviewed=[failing, passing]),  # type: ignore[arg-type]
+        slack_client=fake_slack,  # type: ignore[arg-type]
+        email_client=fake_email,  # type: ignore[arg-type]
+    )
+
+    assert [r.job_id for r in result.rows] == ["j-fail"]
+    assert [r.job_id for r in result.all_rows] == ["j-fail"]
+
+    slack_blob = str(result.payload)
+    assert "tier2-network-failing" in slack_blob
+    assert "tier2-network-passing" not in slack_blob
+
+    html_body = str(fake_email.sent[0]["html_body"])
+    assert "tier2-network-failing" in html_body
+    assert "tier2-network-passing" not in html_body
+
+
+def test_run_digest_only_zero_failure_jobs_celebrates_zero_failures() -> None:
+    cfg = AppConfig(email=EmailConfig(enabled=True))
+    passing = JobRow(
+        job_id="j-zero",
+        job_name="tier2-network-passing",
+        tier="gating",
+        team="network",
+        failure_count=0,
+        reviewed_count=0,
+        rootcoz_url="https://rootcoz.example/results/j-zero",
+    )
+    fake_slack = _FakeSlack()
+    fake_email = _FakeEmail()
+    result = run_digest(
+        cfg,
+        dry_run=False,
+        date_from=date(2026, 7, 27),
+        date_to=date(2026, 8, 2),
+        targets=[_slack_and_email_target()],
+        usergroup_resolver=StaticUsergroupResolver({"network-qe": "S42"}),
+        rootcoz_client=FakeRootcozClient(
+            unreviewed=[passing],
+            all_jobs=[passing],
+        ),  # type: ignore[arg-type]
+        slack_client=fake_slack,  # type: ignore[arg-type]
+        email_client=fake_email,  # type: ignore[arg-type]
+    )
+
+    assert result.rows == []
+    assert result.all_rows == []
+    assert result.target_results[0].total_jobs == 0
+    assert result.target_results[0].celebration_jobs == []
+
+    slack_blob = str(result.payload)
+    assert "Zero" in slack_blob
+    assert "failures for" in slack_blob
+    assert "All" not in slack_blob
+    assert "tier2-network-passing" not in slack_blob
+
+    html_body = str(fake_email.sent[0]["html_body"])
+    assert "Zero" in html_body
+    assert "failures for" in html_body
+    assert "All" not in html_body
+    assert "tier2-network-passing" not in html_body
+
+
+def test_run_digest_celebration_counts_only_failing_jobs() -> None:
+    cfg = AppConfig(email=EmailConfig(enabled=True))
+    reviewed_failure = JobRow(
+        job_id="j-rev",
+        job_name="tier2-network-reviewed",
+        tier="gating",
+        team="network",
+        failure_count=2,
+        reviewed_count=2,
+        rootcoz_url="https://rootcoz.example/results/j-rev",
+        bundle="v4.22.6.rhel9-9",
+    )
+    passing1 = JobRow(
+        job_id="j-pass-1",
+        job_name="tier2-network-pass-1",
+        tier="gating",
+        team="network",
+        failure_count=0,
+        reviewed_count=0,
+        rootcoz_url="https://rootcoz.example/results/j-pass-1",
+    )
+    passing2 = JobRow(
+        job_id="j-pass-2",
+        job_name="tier2-network-pass-2",
+        tier="gating",
+        team="network",
+        failure_count=0,
+        reviewed_count=0,
+        rootcoz_url="https://rootcoz.example/results/j-pass-2",
+    )
+    fake_slack = _FakeSlack()
+    fake_email = _FakeEmail()
+    result = run_digest(
+        cfg,
+        dry_run=False,
+        date_from=date(2026, 7, 27),
+        date_to=date(2026, 8, 2),
+        targets=[_slack_and_email_target()],
+        usergroup_resolver=StaticUsergroupResolver({"network-qe": "S42"}),
+        rootcoz_client=FakeRootcozClient(
+            unreviewed=[],
+            all_jobs=[reviewed_failure, passing1, passing2],
+        ),  # type: ignore[arg-type]
+        slack_client=fake_slack,  # type: ignore[arg-type]
+        email_client=fake_email,  # type: ignore[arg-type]
+    )
+
+    assert result.target_results[0].total_jobs == 1
+    assert result.target_results[0].celebration_jobs == [reviewed_failure]
+
+    slack_blob = str(result.payload)
+    assert "All *1*" in slack_blob
+    assert "tier2-network-reviewed" in slack_blob
+    assert "tier2-network-pass-1" not in slack_blob
+    assert "tier2-network-pass-2" not in slack_blob
+
+    html_body = str(fake_email.sent[0]["html_body"])
+    assert "All <strong>1</strong>" in html_body
+    assert "tier2-network-reviewed" in html_body
+    assert "tier2-network-pass-1" not in html_body
+    assert "tier2-network-pass-2" not in html_body
+
+
+def test_run_digest_injected_rows_applies_exclude_versions_and_patterns() -> None:
+    cfg = AppConfig(
+        digest=DigestConfig(
+            exclude_versions=["4.99"],
+            exclude_job_patterns=["s390x"],
+        ),
+        email=EmailConfig(enabled=True),
+    )
+    kept = JobRow(
+        job_id="j-keep",
+        job_name="tier2-network-4.22-gating",
+        tier="gating",
+        team="network",
+        version="4.22",
+        failure_count=2,
+        reviewed_count=0,
+        jenkins_url="https://jenkins.example/job/tier2-network-4.22-gating/1/",
+        rootcoz_url="https://rootcoz.example/results/j-keep",
+    )
+    excluded_version = JobRow(
+        job_id="j-499",
+        job_name="tier2-network-4.99-gating",
+        tier="gating",
+        team="network",
+        version="4.99",
+        failure_count=3,
+        reviewed_count=0,
+        jenkins_url="https://jenkins.example/job/tier2-network-4.99-gating/2/",
+        rootcoz_url="https://rootcoz.example/results/j-499",
+    )
+    excluded_pattern = JobRow(
+        job_id="j-s390x",
+        job_name="tier2-network-s390x-gating",
+        tier="gating",
+        team="network",
+        version="4.22",
+        failure_count=4,
+        reviewed_count=0,
+        jenkins_url="https://jenkins.example/job/tier2-network-s390x-gating/3/",
+        rootcoz_url="https://rootcoz.example/results/j-s390x",
+    )
+    fake_slack = _FakeSlack()
+    fake_email = _FakeEmail()
+    result = run_digest(
+        cfg,
+        dry_run=False,
+        date_from=date(2026, 7, 27),
+        date_to=date(2026, 8, 2),
+        rows=[kept, excluded_version, excluded_pattern],
+        targets=[_slack_and_email_target()],
+        usergroup_resolver=StaticUsergroupResolver({"network-qe": "S42"}),
+        slack_client=fake_slack,  # type: ignore[arg-type]
+        email_client=fake_email,  # type: ignore[arg-type]
+    )
+
+    assert [r.job_id for r in result.rows] == ["j-keep"]
+    assert [r.job_id for r in result.all_rows] == ["j-keep"]
+
+    slack_blob = str(result.payload)
+    assert "tier2-network-4.22-gating" in slack_blob
+    assert "tier2-network-4.99-gating" not in slack_blob
+    assert "tier2-network-s390x-gating" not in slack_blob
+
+    html_body = str(fake_email.sent[0]["html_body"])
+    assert "tier2-network-4.22-gating" in html_body
+    assert "tier2-network-4.99-gating" not in html_body
+    assert "tier2-network-s390x-gating" not in html_body

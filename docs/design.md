@@ -34,10 +34,23 @@ When `[jenkins.miss_check] enabled = true`, before Slack post the digest may:
 2. Keep only gating jobs: name contains `require_name_substring` (default `gating`)
    and `JOB_METADATA.labels` includes `require_labels` (default `gate`) — drops
    non-gating view members such as `test-ssp-cnv-4.18`
-3. Read `JOB_METADATA.team` and map via `[jenkins.team_map]` to TARGETS slugs;
-   read bundle from `DATA_BUNDLE_VERSION`
-4. Diff against rootcoz inventory; merge misses into the **same** Slack digest
-   table with rootcoz=`missing` (Job / Bundle / reviewed / rootcoz)
+3. Read `JOB_METADATA.team` (mapped via `[jenkins.team_map]` to `TARGETS`
+   slugs), `JOB_METADATA.version` (used by `digest.exclude_versions`; builds
+   with missing/empty `JOB_METADATA.version` are kept), and bundle from
+   `DATA_BUNDLE_VERSION`
+4. Diff against the unfiltered rootcoz presence inventory (including
+   `failure_count == 0`, so recorded builds are not flagged as false-positive
+   misses); merge misses into the **same** Slack digest table with
+   rootcoz=`missing` (Job / Bundle / reviewed / rootcoz). For displayed miss
+   rows, the digest inspects the Jenkins build console tail (same-origin,
+   bounded) and renders `missing (Jenkins exception)` in the `rootcoz` column
+   when the build terminated due to a Jenkins/agent/remoting/JVM exception
+   (e.g. `AgentOfflineException`, `FlowInterruptedException`, remoting
+   `IOException`, `OutOfMemoryError`). Jenkins miss rows (before
+   `max_miss_rows` capping) and fallback rows apply
+   `digest.exclude_job_patterns` and `digest.exclude_versions` (excluded builds
+   do not emit unmapped-team warnings) and remain governed by `build_results`
+   (never `SUCCESS`)
 5. If Jenkins is down: still send rootcoz digests + Slack comment
 6. If rootcoz is down: per-team Slack digests from Jenkins + comment; include
    rootcoz `/results/` links when found on the job/build
@@ -52,7 +65,11 @@ Jenkins credentials: `JENKINS_USER` / `JENKINS_TOKEN` (Secret). Non-secrets:
 - **Rootcoz API:** `GET /api/dashboard/filtered` with `Authorization: Bearer <api_key>`,
   `date_from`/`date_to`, `review_status=not_reviewed`, and `limit=0`. Multiple digest
   `tiers` are queried as separate `label=` requests and merged (OR); the API ANDs
-  multiple labels in one request.
+  multiple labels in one request. Digest tables (Slack and email) and celebration
+  counts/job lists only include rootcoz jobs with `failure_count > 0` (filtered
+  client-side), excluding `SUCCESS`/zero-failure builds returned by the API both
+  under `review_status=not_reviewed` (digest queries) and unfiltered queries
+  (celebration).
 - **Job links:** rootcoz `/results/{job_id}`; Jenkins URLs from the API response
   (`jenkins_url` / `build_url`)
 - **Routing:** `TARGETS` JSON maps each team to optional Slack (`channel` + `usergroup`)

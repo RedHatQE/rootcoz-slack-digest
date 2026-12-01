@@ -94,6 +94,7 @@ class JobRow(BaseModel):
     bundle: str = ""
     # Jenkins miss-check: show rootcoz column as ``missing`` (same digest table).
     rootcoz_missing: bool = False
+    rootcoz_missing_reason: str = ""
 
     @property
     def not_reviewed(self) -> int:
@@ -140,6 +141,11 @@ class DigestConfig(BaseModel):
         if value is None or value == []:
             return list(DEFAULT_COLUMNS)
         return value
+
+    @field_validator("exclude_versions", mode="after")
+    @classmethod
+    def _normalize_exclude_versions(cls, value: list[str]) -> list[str]:
+        return [cleaned for v in value if (cleaned := v.strip())]
 
 
 class MessageConfig(BaseModel):

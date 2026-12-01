@@ -14,7 +14,7 @@ from rootcoz_slack_digest.models import JobRow, RootcozConfig, WeekWindow
 logger = logging.getLogger(__name__)
 
 
-def _safe_int(value: object, default: int = 0) -> int:
+def _safe_int(value: Any, default: int = 0) -> int:
     try:
         return int(value) if value is not None else default
     except TypeError, ValueError:
@@ -89,6 +89,7 @@ class RootcozClient:
         *,
         exclude_versions: list[str] | None = None,
         include_tags: list[str] | None = None,
+        only_with_failures: bool = False,
     ) -> list[JobRow]:
         """Parse API JSON into JobRow list."""
         if not isinstance(payload, (list, dict)):
@@ -99,7 +100,11 @@ class RootcozClient:
 
         fm = self._config.field_map
         config_vars = {"url": self._config.url.rstrip("/")}
+        excluded_versions = (
+            {v.strip() for v in exclude_versions if v.strip()} if exclude_versions else set()
+        )
         rows: list[JobRow] = []
+        skipped_zero_failures = 0
         for job in payload:
             if not isinstance(job, dict):
                 continue
@@ -109,7 +114,7 @@ class RootcozClient:
             version = str(resolve_path(job, fm.version) or "")
 
             # Check version exclusions
-            if exclude_versions and version in exclude_versions:
+            if excluded_versions and version.strip() in excluded_versions:
                 continue
 
             tier_raw = resolve_path(job, fm.tier)
@@ -126,6 +131,9 @@ class RootcozClient:
                 build_int = None
 
             failures = _safe_int(resolve_path(job, fm.failures))
+            if only_with_failures and failures <= 0:
+                skipped_zero_failures += 1
+                continue
             reviewed = _safe_int(resolve_path(job, fm.reviewed))
             created_at = str(resolve_path(job, fm.created_at) or "")
 
@@ -176,6 +184,8 @@ class RootcozClient:
                     bundle=bundle,
                 )
             )
+        if skipped_zero_failures > 0:
+            logger.debug("Skipped %d zero-failure rootcoz job(s)", skipped_zero_failures)
         return rows
 
     def _fetch_filtered_rows(
@@ -188,6 +198,7 @@ class RootcozClient:
         exclude_versions: list[str] | None = None,
         include_tags: list[str] | None = None,
         include_review_status: bool,
+        only_with_failures: bool,
     ) -> list[JobRow]:
         """One API request; ``labels`` sent as repeated ``label`` params (AND on server)."""
         params = self._query_params(
@@ -197,12 +208,13 @@ class RootcozClient:
             exclude_labels=exclude_labels,
             include_review_status=include_review_status,
         )
-        resp = self._client.get(self._config.endpoint, params=params)
+        resp = self._client.get(self._config.endpoint, params=tuple(params))
         resp.raise_for_status()
         return self._parse_job_rows(
             resp.json(),
             exclude_versions=exclude_versions,
             include_tags=include_tags,
+            only_with_failures=only_with_failures,
         )
 
     def _fetch_rows_for_labels(
@@ -215,6 +227,7 @@ class RootcozClient:
         exclude_versions: list[str] | None = None,
         include_tags: list[str] | None = None,
         include_review_status: bool,
+        only_with_failures: bool,
     ) -> list[JobRow]:
         """Fetch jobs for labels with OR semantics.
 
@@ -222,25 +235,16 @@ class RootcozClient:
         label). Digest tiers are meant as a union, so we query each label separately
         and merge by ``(job_id, build_number)``.
         """
-        if not labels:
+        if not labels or len(labels) == 1:
             rows = self._fetch_filtered_rows(
                 window,
                 team=team,
-                labels=None,
+                labels=labels or None,
                 exclude_labels=exclude_labels,
                 exclude_versions=exclude_versions,
                 include_tags=include_tags,
                 include_review_status=include_review_status,
-            )
-        elif len(labels) == 1:
-            rows = self._fetch_filtered_rows(
-                window,
-                team=team,
-                labels=labels,
-                exclude_labels=exclude_labels,
-                exclude_versions=exclude_versions,
-                include_tags=include_tags,
-                include_review_status=include_review_status,
+                only_with_failures=only_with_failures,
             )
         else:
             merged: dict[tuple[str, int | None], JobRow] = {}
@@ -253,16 +257,19 @@ class RootcozClient:
                     exclude_versions=exclude_versions,
                     include_tags=include_tags,
                     include_review_status=include_review_status,
+                    only_with_failures=only_with_failures,
                 ):
                     merged[(row.job_id, row.build_number)] = row
             rows = list(merged.values())
         logger.info(
-            "Fetched %d jobs from rootcoz (%s) team=%r labels=%s review_status=%s",
+            "Fetched %d jobs from rootcoz (%s) team=%r labels=%s "
+            "review_status=%s only_with_failures=%s",
             len(rows),
             self._config.endpoint,
             team,
             labels,
             include_review_status,
+            only_with_failures,
         )
         return rows
 
@@ -276,8 +283,11 @@ class RootcozClient:
         exclude_versions: list[str] | None = None,
         include_tags: list[str] | None = None,
     ) -> list[JobRow]:
-        """Fetch jobs with server-side filtering via API query params.
+        """Fetch digest jobs with ``failure_count > 0``.
 
+        Server-side API query params filter by date, team, labels, and
+        ``review_status``; ``failure_count > 0`` (alongside ``exclude_versions``
+        and ``include_tags``) is filtered client-side during response parsing.
         Multiple ``labels`` are OR'd (one request per label, then merged).
         """
         return self._fetch_rows_for_labels(
@@ -288,6 +298,7 @@ class RootcozClient:
             exclude_versions=exclude_versions,
             include_tags=include_tags,
             include_review_status=True,
+            only_with_failures=True,
         )
 
     def fetch_all_jobs(
@@ -302,6 +313,9 @@ class RootcozClient:
     ) -> list[JobRow]:
         """Fetch all jobs (reviewed + unreviewed) for celebration / inventory.
 
+        Zero-failure (``failure_count <= 0``) rows are intentionally retained so
+        Jenkins miss-check presence inventory includes all recorded builds;
+        celebration callers filter ``failure_count > 0`` themselves.
         Multiple ``labels`` are OR'd (one request per label, then merged).
         """
         return self._fetch_rows_for_labels(
@@ -312,4 +326,5 @@ class RootcozClient:
             exclude_versions=exclude_versions,
             include_tags=include_tags,
             include_review_status=False,
+            only_with_failures=False,
         )
