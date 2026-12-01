@@ -1,5 +1,6 @@
 """Tests for rootcoz API client query params."""
 
+import logging
 from datetime import date
 from typing import Any
 
@@ -66,6 +67,7 @@ def test_fetch_job_rows_sends_server_side_filters() -> None:
         assert params.get("date_to") == "2026-08-01"
         assert params.get_list("exclude_label") == ["s390x"]
         assert params.get("review_status") == "not_reviewed"
+        assert params.get_list("test_result") == ["has_failures"]
         assert len(params.get_list("label")) == 1
 
 
@@ -117,7 +119,15 @@ def test_fetch_all_jobs_omits_review_status() -> None:
 
     transport = httpx.MockTransport(handler)
     http = httpx.Client(transport=transport, base_url="https://rootcoz.example")
-    cfg = RootcozConfig(url="https://rootcoz.example", api_key="test-key")
+    cfg = RootcozConfig(
+        url="https://rootcoz.example",
+        api_key="test-key",
+        params={
+            "review_status": "not_reviewed",
+            "test_result": "has_failures",
+            "limit": "0",
+        },
+    )
     window: WeekWindow = week_from_dates(date(2026, 7, 26), date(2026, 8, 1))
 
     with RootcozClient(cfg, client=http) as client:
@@ -133,6 +143,7 @@ def test_fetch_all_jobs_omits_review_status() -> None:
     assert rows[0].rootcoz_url == "https://rootcoz.example/results/j1"
     params = httpx.URL(captured["url"]).params
     assert "review_status" not in params
+    assert "test_result" not in params
     assert params.get("team") == "network"
     assert params.get_list("label") == ["gating"]
     assert params.get_list("exclude_label") == ["s390x"]
@@ -316,10 +327,10 @@ def test_fetch_job_rows_excludes_zero_failure_jobs(labels: list[str] | None) -> 
 
 @pytest.mark.parametrize("labels", [None, ["gating"], ["gating", "release-checklist"]])
 def test_fetch_all_jobs_keeps_zero_failure_jobs(labels: list[str] | None) -> None:
-    captured_labels: list[list[str]] = []
+    captured: list[httpx.URL] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
-        captured_labels.append(request.url.params.get_list("label"))
+        captured.append(request.url)
         return httpx.Response(
             200,
             json=[
@@ -342,12 +353,233 @@ def test_fetch_all_jobs_keeps_zero_failure_jobs(labels: list[str] | None) -> Non
 
     transport = httpx.MockTransport(handler)
     http = httpx.Client(transport=transport, base_url="https://rootcoz.example")
-    cfg = RootcozConfig(url="https://rootcoz.example", api_key="test-key")
+    cfg = RootcozConfig(
+        url="https://rootcoz.example",
+        api_key="test-key",
+        params={
+            "review_status": "not_reviewed",
+            "test_result": "has_failures",
+            "limit": "0",
+        },
+    )
     window: WeekWindow = week_from_dates(date(2026, 7, 26), date(2026, 8, 1))
 
     with RootcozClient(cfg, client=http) as client:
         rows = client.fetch_all_jobs(window, team="network", labels=labels)
 
-    assert captured_labels == ([[lbl] for lbl in labels] if labels else [[]])
+    assert [u.params.get_list("label") for u in captured] == (
+        [[lbl] for lbl in labels] if labels else [[]]
+    )
+    for url in captured:
+        assert "review_status" not in url.params
+        assert "test_result" not in url.params
     assert [r.job_id for r in rows] == ["j-fail", "j-zero"]
     assert [r.failure_count for r in rows] == [2, 0]
+
+
+@pytest.mark.parametrize(
+    ("configured_params", "expect_warning"),
+    [
+        (None, False),
+        ({"review_status": "not_reviewed", "limit": "0"}, False),
+        ({"review_status": "not_reviewed", "test_result": "", "limit": "0"}, True),
+        ({"review_status": "not_reviewed", "test_result": "all", "limit": "0"}, True),
+        ({"review_status": "not_reviewed", "test_result": "passed", "limit": "0"}, True),
+        ({"review_status": "not_reviewed", "test_result": "has_failures", "limit": "0"}, True),
+    ],
+)
+def test_fetch_job_rows_sends_single_test_result_has_failures(
+    configured_params: dict[str, str] | None,
+    expect_warning: bool,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    captured: list[httpx.URL] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request.url)
+        return httpx.Response(200, json=[])
+
+    transport = httpx.MockTransport(handler)
+    http = httpx.Client(transport=transport, base_url="https://rootcoz.example")
+    cfg = (
+        RootcozConfig(url="https://rootcoz.example", api_key="test-key")
+        if configured_params is None
+        else RootcozConfig(
+            url="https://rootcoz.example",
+            api_key="test-key",
+            params=configured_params,
+        )
+    )
+    window: WeekWindow = week_from_dates(date(2026, 7, 26), date(2026, 8, 1))
+
+    with (
+        caplog.at_level(logging.WARNING, logger="rootcoz_slack_digest.rootcoz_client"),
+        RootcozClient(cfg, client=http) as client,
+    ):
+        client.fetch_job_rows(window, team="network")
+        client.fetch_job_rows(window, team="network")
+
+    assert len(captured) == 2
+    for url in captured:
+        params = url.params
+        assert params.get_list("review_status") == ["not_reviewed"]
+        assert params.get_list("test_result") == ["has_failures"]
+
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    if expect_warning:
+        assert len(warnings) == 1
+        assert "test_result" in warnings[0].message
+    else:
+        assert warnings == []
+
+
+@pytest.mark.parametrize("only_with_failures", [False, True])
+def test_fetch_all_jobs_multi_label_or_respects_only_with_failures(
+    only_with_failures: bool,
+) -> None:
+    captured: list[httpx.URL] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request.url)
+        label = request.url.params.get("label") or "unknown"
+        return httpx.Response(
+            200,
+            json=[
+                {
+                    "job_id": f"fail-{label}",
+                    "job_name": f"failing-{label}",
+                    "metadata": {"team": "network", "version": "4.22", "labels": [label]},
+                    "failure_count": 2,
+                    "reviewed_count": 2,
+                },
+                {
+                    "job_id": f"zero-{label}",
+                    "job_name": f"passing-{label}",
+                    "metadata": {"team": "network", "version": "4.22", "labels": [label]},
+                    "failure_count": 0,
+                    "reviewed_count": 0,
+                },
+                {
+                    "job_id": f"neg-{label}",
+                    "job_name": f"negative-{label}",
+                    "metadata": {"team": "network", "version": "4.22", "labels": [label]},
+                    "failure_count": -1,
+                    "reviewed_count": 0,
+                },
+            ],
+        )
+
+    transport = httpx.MockTransport(handler)
+    http = httpx.Client(transport=transport, base_url="https://rootcoz.example")
+    cfg = RootcozConfig(
+        url="https://rootcoz.example",
+        api_key="test-key",
+        params={
+            "review_status": "not_reviewed",
+            "test_result": "passed",
+            "limit": "0",
+        },
+    )
+    window: WeekWindow = week_from_dates(date(2026, 7, 26), date(2026, 8, 1))
+
+    with RootcozClient(cfg, client=http) as client:
+        rows = client.fetch_all_jobs(
+            window,
+            team="network",
+            labels=["gating", "release-checklist"],
+            only_with_failures=only_with_failures,
+        )
+
+    assert [u.params.get_list("label") for u in captured] == [["gating"], ["release-checklist"]]
+    for url in captured:
+        assert "review_status" not in url.params
+        if only_with_failures:
+            assert url.params.get_list("test_result") == ["has_failures"]
+        else:
+            assert "test_result" not in url.params
+
+    if only_with_failures:
+        assert {r.job_id for r in rows} == {"fail-gating", "fail-release-checklist"}
+        assert all(r.failure_count > 0 for r in rows)
+    else:
+        assert {r.job_id for r in rows} == {
+            "fail-gating",
+            "zero-gating",
+            "neg-gating",
+            "fail-release-checklist",
+            "zero-release-checklist",
+            "neg-release-checklist",
+        }
+        assert sum(1 for r in rows if r.failure_count == 0) == 2
+
+
+@pytest.mark.parametrize(
+    "configured_params",
+    [
+        None,
+        {"review_status": "not_reviewed", "limit": "0"},
+        {"review_status": "not_reviewed", "test_result": "passed", "limit": "0"},
+    ],
+)
+def test_fetch_all_jobs_only_with_failures_sends_test_result_and_drops_non_positive_rows(
+    configured_params: dict[str, str] | None,
+) -> None:
+    captured: list[httpx.URL] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request.url)
+        return httpx.Response(
+            200,
+            json=[
+                {
+                    "job_id": "j-fail",
+                    "job_name": "failing-job",
+                    "metadata": {"team": "network", "version": "4.22", "labels": ["gating"]},
+                    "failure_count": 2,
+                    "reviewed_count": 2,
+                },
+                {
+                    "job_id": "j-zero",
+                    "job_name": "passing-job",
+                    "metadata": {"team": "network", "version": "4.22", "labels": ["gating"]},
+                    "failure_count": 0,
+                    "reviewed_count": 0,
+                },
+                {
+                    "job_id": "j-missing",
+                    "job_name": "missing-failure-count-job",
+                    "metadata": {"team": "network", "version": "4.22", "labels": ["gating"]},
+                    "reviewed_count": 0,
+                },
+                {
+                    "job_id": "j-neg",
+                    "job_name": "negative-failure-count-job",
+                    "metadata": {"team": "network", "version": "4.22", "labels": ["gating"]},
+                    "failure_count": -1,
+                    "reviewed_count": 0,
+                },
+            ],
+        )
+
+    transport = httpx.MockTransport(handler)
+    http = httpx.Client(transport=transport, base_url="https://rootcoz.example")
+    cfg = (
+        RootcozConfig(url="https://rootcoz.example", api_key="test-key")
+        if configured_params is None
+        else RootcozConfig(
+            url="https://rootcoz.example",
+            api_key="test-key",
+            params=configured_params,
+        )
+    )
+    window: WeekWindow = week_from_dates(date(2026, 7, 26), date(2026, 8, 1))
+
+    with RootcozClient(cfg, client=http) as client:
+        rows = client.fetch_all_jobs(window, team="network", only_with_failures=True)
+
+    assert len(captured) == 1
+    params = captured[0].params
+    assert "review_status" not in params
+    assert params.get_list("test_result") == ["has_failures"]
+    assert [r.job_id for r in rows] == ["j-fail"]
+    assert rows[0].failure_count == 2

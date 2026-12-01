@@ -10,6 +10,7 @@ from rootcoz_slack_digest.models import (
     EmailTargetConfig,
     FieldMapConfig,
     MessageConfig,
+    RootcozConfig,
     SlackTargetConfig,
     Target,
     TierLabelsConfig,
@@ -74,3 +75,12 @@ def test_digest_config_normalizes_exclude_versions() -> None:
         "5.99",
     ]
     assert DigestConfig(exclude_versions=["", "  "]).exclude_versions == []
+
+
+def test_rootcoz_config_default_params_omit_client_managed_test_result() -> None:
+    cfg = RootcozConfig()
+    assert cfg.params == {
+        "review_status": "not_reviewed",
+        "limit": "0",
+    }
+    assert "test_result" not in cfg.params

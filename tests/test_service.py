@@ -6,11 +6,14 @@ from datetime import date
 import pytest
 
 from fakes import FakeRootcozClient, StaticUsergroupResolver
+from rootcoz_slack_digest.jenkins_client import JenkinsBuildRef
 from rootcoz_slack_digest.models import (
     AppConfig,
     DigestConfig,
     EmailConfig,
     EmailTargetConfig,
+    JenkinsConfig,
+    JenkinsMissCheckConfig,
     JobRow,
     SlackTargetConfig,
     Target,
@@ -508,6 +511,10 @@ def test_run_digest_celebration_counts_only_failing_jobs() -> None:
     )
     fake_slack = _FakeSlack()
     fake_email = _FakeEmail()
+    fake_rootcoz = FakeRootcozClient(
+        unreviewed=[],
+        all_jobs=[reviewed_failure, passing1, passing2],
+    )
     result = run_digest(
         cfg,
         dry_run=False,
@@ -515,14 +522,13 @@ def test_run_digest_celebration_counts_only_failing_jobs() -> None:
         date_to=date(2026, 8, 2),
         targets=[_slack_and_email_target()],
         usergroup_resolver=StaticUsergroupResolver({"network-qe": "S42"}),
-        rootcoz_client=FakeRootcozClient(
-            unreviewed=[],
-            all_jobs=[reviewed_failure, passing1, passing2],
-        ),  # type: ignore[arg-type]
+        rootcoz_client=fake_rootcoz,  # type: ignore[arg-type]
         slack_client=fake_slack,  # type: ignore[arg-type]
         email_client=fake_email,  # type: ignore[arg-type]
     )
 
+    assert len(fake_rootcoz.all_jobs_calls) == 1
+    assert fake_rootcoz.all_jobs_calls[0]["only_with_failures"] is True
     assert result.target_results[0].total_jobs == 1
     assert result.target_results[0].celebration_jobs == [reviewed_failure]
 
@@ -606,3 +612,178 @@ def test_run_digest_injected_rows_applies_exclude_versions_and_patterns() -> Non
     assert "tier2-network-4.22-gating" in html_body
     assert "tier2-network-4.99-gating" not in html_body
     assert "tier2-network-s390x-gating" not in html_body
+
+
+def test_run_digest_only_with_failures_flag_celebration_vs_miss_check_inventory() -> None:
+    class _FakeJenkins:
+        def __init__(self, builds: list[JenkinsBuildRef]) -> None:
+            self._builds = builds
+
+        def fetch_builds_in_window(self, window: object) -> list[JenkinsBuildRef]:
+            del window
+            return list(self._builds)
+
+        def close(self) -> None:
+            return None
+
+    cfg = AppConfig(
+        jenkins=JenkinsConfig(
+            url="https://jenkins.example",
+            user="u",
+            token="t",
+            miss_check=JenkinsMissCheckConfig(
+                enabled=True,
+                scopes=["gating"],
+                attach_to_slack=True,
+            ),
+            team_map={"Network": "network"},
+        ),
+    )
+    reviewed_failure = JobRow(
+        job_id="j-rev",
+        job_name="tier2-network-reviewed",
+        tier="gating",
+        team="network",
+        failure_count=2,
+        reviewed_count=2,
+        build_number=5,
+        jenkins_url="https://jenkins.example/job/tier2-network-reviewed/5/",
+        rootcoz_url="https://rootcoz.example/results/j-rev",
+    )
+    passing_inventory = JobRow(
+        job_id="j-pass",
+        job_name="tier2-network-passing",
+        tier="gating",
+        team="network",
+        failure_count=0,
+        reviewed_count=0,
+        build_number=7,
+        jenkins_url="https://jenkins.example/job/tier2-network-passing/7/",
+        rootcoz_url="https://rootcoz.example/results/j-pass",
+    )
+    jenkins_build = JenkinsBuildRef(
+        job_name="tier2-network-passing",
+        build_number=7,
+        jenkins_url="https://jenkins.example/job/tier2-network-passing/7/",
+        result="FAILURE",
+        timestamp_ms=1,
+        team_display="Network",
+        team="network",
+        rootcoz_url="",
+        version="4.22",
+        bundle="v4.22.0",
+        labels=("gating",),
+    )
+    fake_rootcoz = FakeRootcozClient(
+        unreviewed=[],
+        all_jobs=[reviewed_failure, passing_inventory],
+    )
+    result = run_digest(
+        cfg,
+        dry_run=True,
+        date_from=date(2026, 7, 27),
+        date_to=date(2026, 8, 2),
+        targets=[_slack_target()],
+        usergroup_resolver=StaticUsergroupResolver({"network-qe": "S42"}),
+        rootcoz_client=fake_rootcoz,  # type: ignore[arg-type]
+        jenkins_client=_FakeJenkins([jenkins_build]),  # type: ignore[arg-type]
+    )
+
+    assert len(fake_rootcoz.all_jobs_calls) == 2
+    celebration_call, inventory_call = fake_rootcoz.all_jobs_calls
+    assert celebration_call["team"] == "network"
+    assert celebration_call["only_with_failures"] is True
+    assert inventory_call["team"] == ""
+    assert inventory_call["only_with_failures"] is False
+
+    # Defense-in-depth: celebration filters out failure_count == 0 even when returned by client,
+    # while miss-check inventory still retains the zero-failure row to suppress false misses.
+    assert result.target_results[0].total_jobs == 1
+    assert result.target_results[0].celebration_jobs == [reviewed_failure]
+    assert result.rows == []
+    blob = str(result.payload)
+    assert "tier2-network-reviewed" in blob
+    assert "tier2-network-passing" not in blob
+    assert "missing" not in blob.lower()
+
+
+def test_run_digest_celebration_falls_back_for_legacy_rootcoz_client() -> None:
+    class _LegacyRootcozClient:
+        def __init__(self, all_jobs: list[JobRow]) -> None:
+            self._all_jobs = all_jobs
+            self.all_jobs_calls: list[dict[str, object]] = []
+
+        def fetch_job_rows(
+            self,
+            window: object,
+            *,
+            team: str = "",
+            labels: list[str] | None = None,
+            exclude_labels: list[str] | None = None,
+            exclude_versions: list[str] | None = None,
+            include_tags: list[str] | None = None,
+        ) -> list[JobRow]:
+            del window, team, labels, exclude_labels, exclude_versions, include_tags
+            return []
+
+        def fetch_all_jobs(
+            self,
+            window: object,
+            *,
+            team: str = "",
+            labels: list[str] | None = None,
+            exclude_labels: list[str] | None = None,
+            exclude_versions: list[str] | None = None,
+            include_tags: list[str] | None = None,
+        ) -> list[JobRow]:
+            self.all_jobs_calls.append(
+                {
+                    "window": window,
+                    "team": team,
+                    "labels": labels,
+                    "exclude_labels": exclude_labels,
+                    "exclude_versions": exclude_versions,
+                    "include_tags": include_tags,
+                }
+            )
+            return [r for r in self._all_jobs if not team or r.team == team]
+
+    reviewed_failure = JobRow(
+        job_id="j-rev",
+        job_name="tier2-network-reviewed",
+        tier="gating",
+        team="network",
+        failure_count=2,
+        reviewed_count=2,
+        rootcoz_url="https://rootcoz.example/results/j-rev",
+    )
+    passing = JobRow(
+        job_id="j-pass",
+        job_name="tier2-network-passing",
+        tier="gating",
+        team="network",
+        failure_count=0,
+        reviewed_count=0,
+        rootcoz_url="https://rootcoz.example/results/j-pass",
+    )
+    legacy_client = _LegacyRootcozClient([reviewed_failure, passing])
+
+    result = run_digest(
+        AppConfig(),
+        dry_run=True,
+        date_from=date(2026, 7, 27),
+        date_to=date(2026, 8, 2),
+        targets=[_slack_target()],
+        usergroup_resolver=StaticUsergroupResolver({"network-qe": "S42"}),
+        rootcoz_client=legacy_client,  # type: ignore[arg-type]
+    )
+
+    assert len(legacy_client.all_jobs_calls) == 1
+    assert legacy_client.all_jobs_calls[0]["team"] == "network"
+    assert "only_with_failures" not in legacy_client.all_jobs_calls[0]
+    assert result.target_results[0].total_jobs == 1
+    assert result.target_results[0].celebration_jobs == [reviewed_failure]
+    blob = str(result.payload)
+    assert "All *1*" in blob
+    assert "tier2-network-reviewed" in blob
+    assert "tier2-network-passing" not in blob
