@@ -40,6 +40,8 @@ data:
     endpoint = "/api/dashboard/filtered"
 
     [rootcoz.params]
+    # RootcozClient manages test_result automatically (has_failures for
+    # digest/celebration queries; omitted for Jenkins miss-check presence inventory).
     review_status = "not_reviewed"
     limit = "0"
 

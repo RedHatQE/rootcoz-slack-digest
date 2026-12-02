@@ -38,9 +38,10 @@ When `[jenkins.miss_check] enabled = true`, before Slack post the digest may:
    slugs), `JOB_METADATA.version` (used by `digest.exclude_versions`; builds
    with missing/empty `JOB_METADATA.version` are kept), and bundle from
    `DATA_BUNDLE_VERSION`
-4. Diff against the unfiltered rootcoz presence inventory (including
-   `failure_count == 0`, so recorded builds are not flagged as false-positive
-   misses); merge misses into the **same** Slack digest table with
+4. Diff against the unfiltered rootcoz presence inventory (queried without
+   `review_status` or `test_result` and retaining `failure_count == 0`, so
+   recorded builds are not flagged as false-positive misses); merge misses into
+   the **same** Slack digest table with
    rootcoz=`missing` (Job / Bundle / reviewed / rootcoz). For displayed miss
    rows, the digest inspects the Jenkins build console tail (same-origin,
    bounded) and renders `missing (Jenkins exception)` in the `rootcoz` column
@@ -63,13 +64,17 @@ Jenkins credentials: `JENKINS_USER` / `JENKINS_TOKEN` (Secret). Non-secrets:
 
 - **Week window:** last complete week in UTC (`week.py`; default Sun–Sat, or Mon–Sun when `week_start = "monday"`)
 - **Rootcoz API:** `GET /api/dashboard/filtered` with `Authorization: Bearer <api_key>`,
-  `date_from`/`date_to`, `review_status=not_reviewed`, and `limit=0`. Multiple digest
-  `tiers` are queried as separate `label=` requests and merged (OR); the API ANDs
-  multiple labels in one request. Digest tables (Slack and email) and celebration
-  counts/job lists only include rootcoz jobs with `failure_count > 0` (filtered
-  client-side), excluding `SUCCESS`/zero-failure builds returned by the API both
-  under `review_status=not_reviewed` (digest queries) and unfiltered queries
-  (celebration).
+  `date_from`/`date_to`, `review_status=not_reviewed`, `limit=0`, and client-managed
+  `test_result=has_failures`. Multiple digest `tiers` are queried as separate `label=`
+  requests and merged (OR); the API ANDs multiple labels in one request. `RootcozClient`
+  manages `test_result` automatically (not configured via `[rootcoz.params]`): digest
+  queries (`review_status=not_reviewed`) and celebration queries (without `review_status`)
+  both send `test_result=has_failures` server-side and retain client-side
+  `failure_count > 0` filtering as defense-in-depth for older rootcoz servers,
+  excluding `SUCCESS`/zero-failure builds from digest tables (Slack and email) and
+  celebration counts/job lists. Unfiltered presence inventory queries for Jenkins
+  miss-check omit both `review_status` and `test_result` and retain
+  `failure_count == 0` builds.
 - **Job links:** rootcoz `/results/{job_id}`; Jenkins URLs from the API response
   (`jenkins_url` / `build_url`)
 - **Routing:** `TARGETS` JSON maps each team to optional Slack (`channel` + `usergroup`)

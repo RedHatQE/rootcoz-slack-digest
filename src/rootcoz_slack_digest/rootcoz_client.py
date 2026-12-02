@@ -37,6 +37,12 @@ class RootcozClient:
             msg = "rootcoz.api_key is required (or ROOTCOZ_API_KEY)"
             raise ValueError(msg)
         self._config = config
+        if "test_result" in self._config.params:
+            logger.warning(
+                "Ignoring configured rootcoz.params.test_result=%r; "
+                "test_result is managed automatically by RootcozClient",
+                self._config.params["test_result"],
+            )
         self._owns_client = client is None
         self._client = client or httpx.Client(
             base_url=config.url.rstrip("/"),
@@ -64,13 +70,19 @@ class RootcozClient:
         labels: list[str] | None = None,
         exclude_labels: list[str] | None = None,
         include_review_status: bool = True,
+        only_with_failures: bool = False,
     ) -> list[tuple[str, str]]:
         """Build API query params for a week window."""
         params: list[tuple[str, str]] = []
         for k, v in self._config.params.items():
             if not include_review_status and k == "review_status":
                 continue
+            # Always client-managed via only_with_failures (has_failures or omit, no duplicates).
+            if k == "test_result":
+                continue
             params.append((k, str(v)))
+        if only_with_failures:
+            params.append(("test_result", "has_failures"))
         params.append(("date_from", window.date_from.isoformat()))
         params.append(("date_to", window.date_to.isoformat()))
         if team:
@@ -207,6 +219,7 @@ class RootcozClient:
             labels=labels,
             exclude_labels=exclude_labels,
             include_review_status=include_review_status,
+            only_with_failures=only_with_failures,
         )
         resp = self._client.get(self._config.endpoint, params=tuple(params))
         resp.raise_for_status()
@@ -285,9 +298,10 @@ class RootcozClient:
     ) -> list[JobRow]:
         """Fetch digest jobs with ``failure_count > 0``.
 
-        Server-side API query params filter by date, team, labels, and
-        ``review_status``; ``failure_count > 0`` (alongside ``exclude_versions``
-        and ``include_tags``) is filtered client-side during response parsing.
+        Server-side API query params filter by date, team, labels,
+        ``review_status``, and ``test_result=has_failures``; ``failure_count > 0``
+        is also enforced client-side as defense-in-depth for pre-upgrade servers
+        (alongside ``exclude_versions`` and ``include_tags``).
         Multiple ``labels`` are OR'd (one request per label, then merged).
         """
         return self._fetch_rows_for_labels(
@@ -310,12 +324,15 @@ class RootcozClient:
         exclude_labels: list[str] | None = None,
         exclude_versions: list[str] | None = None,
         include_tags: list[str] | None = None,
+        only_with_failures: bool = False,
     ) -> list[JobRow]:
         """Fetch all jobs (reviewed + unreviewed) for celebration / inventory.
 
-        Zero-failure (``failure_count <= 0``) rows are intentionally retained so
-        Jenkins miss-check presence inventory includes all recorded builds;
-        celebration callers filter ``failure_count > 0`` themselves.
+        Defaults to ``only_with_failures=False`` so Jenkins miss-check presence
+        inventory omits ``test_result`` and retains zero-failure
+        (``failure_count <= 0``) builds. Pass ``only_with_failures=True`` (e.g.
+        for celebration lookups) to send server-side ``test_result=has_failures``
+        with client-side ``failure_count > 0`` defense-in-depth.
         Multiple ``labels`` are OR'd (one request per label, then merged).
         """
         return self._fetch_rows_for_labels(
@@ -326,5 +343,5 @@ class RootcozClient:
             exclude_versions=exclude_versions,
             include_tags=include_tags,
             include_review_status=False,
-            only_with_failures=False,
+            only_with_failures=only_with_failures,
         )

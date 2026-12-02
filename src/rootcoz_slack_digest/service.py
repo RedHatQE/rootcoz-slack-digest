@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import os
@@ -518,6 +519,26 @@ def run_digest(
     )
 
 
+def _supports_only_with_failures(client: RootcozClient) -> bool:
+    """Return True if ``client.fetch_all_jobs`` accepts ``only_with_failures`` as a keyword."""
+    try:
+        sig = inspect.signature(client.fetch_all_jobs)
+    except (ValueError, TypeError) as exc:
+        logger.debug(
+            "Could not inspect %s.fetch_all_jobs signature: %s",
+            type(client).__name__,
+            exc,
+        )
+        return False
+    param = sig.parameters.get("only_with_failures")
+    if param is not None and param.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    ):
+        return True
+    return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+
+
 def _target_results_for_rows(
     *,
     cfg: AppConfig,
@@ -534,14 +555,30 @@ def _target_results_for_rows(
     if not target_rows:
         all_jobs: list[JobRow] = []
         if not injected_mode and client is not None:
-            all_jobs = client.fetch_all_jobs(
-                window,
-                team=target.team,
-                labels=api_labels or None,
-                exclude_labels=cfg.digest.exclude_labels or None,
-                exclude_versions=cfg.digest.exclude_versions or None,
-                include_tags=cfg.digest.include_tags or None,
-            )
+            if _supports_only_with_failures(client):
+                all_jobs = client.fetch_all_jobs(
+                    window,
+                    team=target.team,
+                    labels=api_labels or None,
+                    exclude_labels=cfg.digest.exclude_labels or None,
+                    exclude_versions=cfg.digest.exclude_versions or None,
+                    include_tags=cfg.digest.include_tags or None,
+                    only_with_failures=True,
+                )
+            else:
+                logger.debug(
+                    "%s.fetch_all_jobs does not accept only_with_failures; "
+                    "falling back to client-side filtering",
+                    type(client).__name__,
+                )
+                all_jobs = client.fetch_all_jobs(
+                    window,
+                    team=target.team,
+                    labels=api_labels or None,
+                    exclude_labels=cfg.digest.exclude_labels or None,
+                    exclude_versions=cfg.digest.exclude_versions or None,
+                    include_tags=cfg.digest.include_tags or None,
+                )
             all_jobs = filter_rows(all_jobs, cfg)
             all_jobs = [r for r in all_jobs if r.failure_count > 0]
         total_jobs = len(all_jobs)

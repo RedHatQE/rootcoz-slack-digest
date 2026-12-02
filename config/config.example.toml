@@ -70,6 +70,10 @@ timeout = 60
 endpoint = "/api/dashboard/filtered"
 
 [rootcoz.params]
+# Note: `test_result` is managed automatically by RootcozClient (`has_failures` for
+# digest and celebration queries; omitted for Jenkins miss-check presence inventory).
+# Do not set `test_result` here — any configured `[rootcoz.params].test_result` is
+# ignored with a warning.
 review_status = "not_reviewed"
 limit = "0"
 

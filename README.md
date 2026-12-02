@@ -4,10 +4,15 @@ Slack (and optional email) digest of [rootcoz](https://github.com/myk-org/rootco
 failures and review progress for CNV QE teams.
 
 **Data source:** rootcoz HTTP API (`GET /api/dashboard/filtered` with Bearer
-auth). Digest tables and celebration counts include only rootcoz jobs with failed
-tests (`failure_count > 0`), excluding passing (`SUCCESS`) jobs recorded in
-rootcoz. This tool does **not** use or link to HTML coverage/rootcause summary
-pages. Jenkins and rootcoz result URLs usually come from the API response.
+auth). `RootcozClient` manages `test_result` automatically: digest and
+celebration queries send `test_result=has_failures` server-side and retain
+client-side `failure_count > 0` filtering as defense-in-depth for older
+rootcoz servers, excluding passing (`SUCCESS`) jobs from digest tables and
+celebration counts. Jenkins miss-check presence inventory omits both
+`review_status` and `test_result` and retains `failure_count == 0` builds so
+recorded passing builds are not flagged as misses. This tool does **not** use
+or link to HTML coverage/rootcause summary pages. Jenkins and rootcoz result
+URLs usually come from the API response.
 
 **Optional Slack miss-check:** when `[jenkins.miss_check] enabled = true`, failed
 builds from a Jenkins view are reconciled before post (per-team via
@@ -90,8 +95,9 @@ Team routing is via `TARGETS`, not `[digest]` config.
 ```
 
 Each entry posts a team-filtered digest — rows are matched by `row.team == target.team`,
-including only rootcoz jobs with failed tests (`failure_count > 0`; passing `SUCCESS`
-jobs recorded in rootcoz are excluded from digest tables and celebration counts).
+including only rootcoz jobs with failed tests (client-managed `test_result=has_failures`
+server-side plus client-side `failure_count > 0` filtering as defense-in-depth; passing
+`SUCCESS` jobs recorded in rootcoz are excluded from digest tables and celebration counts).
 When a team has zero unreviewed failures, a **celebration** message is posted instead:
 - **Zero failures this week** — no failed rootcoz jobs (`failure_count > 0`) for that team
 - **All N failures reviewed** — failed rootcoz jobs existed and all were reviewed
