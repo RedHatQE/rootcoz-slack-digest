@@ -154,11 +154,34 @@ oc create job --from=cronjob/rootcoz-slack-digest staging-$(date +%s) -n REPLACE
 
 ## Development
 
+Run the full check suite (lint + unit tests + E2E) with `tox`, or invoke
+individual environments (matching `tox.ini` and `.github/workflows/ci.yml`):
+
 ```bash
+tox                            # lint + unit tests + E2E
+tox -e lint                    # lint only
+tox -e tests                   # unit tests only (-m "not e2e")
+tox -e e2e                     # end-to-end tests only (-m e2e --no-cov)
 uv run ruff check src tests
 uv run ruff format src tests
-uv run pytest
+uv run pytest                  # unit + E2E
+uv run pytest -m "not e2e"     # unit tests only
+uv run pytest -m e2e --no-cov  # E2E only (no subprocess coverage)
 pre-commit run --all-files
 ```
+
+### End-to-end tests
+
+The end-to-end suite in `tests/e2e/` (marked `@pytest.mark.e2e`) executes the
+real CLI (`python -m rootcoz_slack_digest run` and `render`) as a subprocess
+against local `127.0.0.1` fake Rootcoz, Jenkins, Slack, and SMTP servers. It
+needs no credentials and makes no external network calls. Because the CLI runs
+out-of-process, pass `--no-cov` when invoking pytest directly so `pyproject.toml`
+coverage options do not report misleading 0% subprocess coverage.
+
+Running `tox -e e2e` (or `uv run pytest -m e2e --no-cov`) is **required on every
+code change** and runs in CI (`tox -e e2e`, alongside unit tests via
+`tox -e tests`) on every PR and push to `main`. New features or behavior changes
+must add or extend E2E coverage in `tests/e2e/`.
 
 See [docs/design.md](docs/design.md) and [AGENTS.md](AGENTS.md).

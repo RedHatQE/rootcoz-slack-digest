@@ -40,6 +40,7 @@ quote-style = "double"
 testpaths = ["tests"]
 pythonpath = ["src", "tests"]
 addopts = "--cov=rootcoz_slack_digest --cov-report=term-missing"
+markers = ["e2e: end-to-end tests that run the real CLI against local fake servers"]
 
 [tool.mypy]
 python_version = "3.14"

@@ -97,6 +97,20 @@ Slack. Runtime resolves handle → `<!subteam^ID>` (`usergroups:read` + bot toke
 Webhook mode (`slack.mode = "webhook"`) supports at most one `TARGETS` entry with Slack;
 use bot mode for multi-target channel routing. Email-only targets do not count toward that limit.
 
+## Verification (E2E)
+
+End-to-end verification (`tests/e2e/`, marked `@pytest.mark.e2e`, executed via
+`tox -e e2e` or `uv run pytest -m e2e --no-cov`) exercises the real CLI
+subprocess (`python -m rootcoz_slack_digest run` / `render`) end to end against
+deterministic stdlib `127.0.0.1` fake servers for Rootcoz, Jenkins, Slack, and
+SMTP — no external network access or real credentials are permitted. `--no-cov`
+avoids misleading 0% subprocess coverage from `pyproject.toml` `addopts`.
+Running `uv run pytest` executes both unit and E2E tests (`uv run pytest -m "not e2e"`
+or `tox -e tests` runs unit tests only). Passing both unit (`tox -e tests`) and
+E2E (`tox -e e2e`) suites is a required gate on every code change (locally and
+in `.github/workflows/ci.yml`), and any new feature or behavior change must
+extend `tests/e2e/` to cover its CLI path.
+
 ## Deploy
 
 Namespace `REPLACE_NAMESPACE`. Secret for credentials; ConfigMap for `config.toml`;
