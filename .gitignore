@@ -14,6 +14,7 @@ venv/
 .coverage
 htmlcov/
 .mypy_cache/
+.tox/
 
 # Local config / secrets
 config/config.toml
@@ -28,3 +29,5 @@ config/config.toml
 # Pi / agent
 .pi/tmp/
 .dev
+# Local code-graph cache
+/graft/

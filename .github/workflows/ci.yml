@@ -19,5 +19,7 @@ jobs:
         run: uv tool install tox --with tox-uv
       - name: Run lint
         run: tox -e lint
-      - name: Run tests
+      - name: Run unit tests
         run: tox -e tests
+      - name: Run E2E tests
+        run: tox -e e2e
