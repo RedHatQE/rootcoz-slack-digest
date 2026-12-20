@@ -6,7 +6,7 @@ import inspect
 import json
 import logging
 import os
-from datetime import date
+from datetime import UTC, date, datetime
 
 import httpx
 from pydantic import ValidationError
@@ -43,7 +43,6 @@ from rootcoz_slack_digest.slack_client import SlackClient
 from rootcoz_slack_digest.slack_format import (
     COMMENT_BOTH_DOWN,
     COMMENT_JENKINS_DOWN,
-    _link,
     _safe_format,
     both_down_payload,
     build_message,
@@ -125,6 +124,26 @@ def _load_targets() -> list[Target]:
     except ValidationError as exc:
         msg = f"TARGETS entry validation failed: {exc}"
         raise ValueError(msg) from exc
+
+
+def _digest_dedup_id(
+    window: WeekWindow,
+    team: str,
+    *,
+    prefix: str = "rootcoz-digest",
+) -> str:
+    """Stable Slack block_id for one team's digest in a given week window."""
+    return f"{prefix}:{window.date_from.isoformat()}:{window.date_to.isoformat()}:{team}"[:255]
+
+
+def _with_block_id(
+    payload: list[dict[str, object]] | str,
+    block_id: str,
+) -> list[dict[str, object]] | str:
+    """Return a shallow copy of Block Kit payload with ``block_id`` on the first block."""
+    if isinstance(payload, list) and payload:
+        return [{**payload[0], "block_id": block_id}, *payload[1:]]
+    return payload
 
 
 def _target_label(target: Target) -> str:
@@ -217,6 +236,7 @@ def run_digest(
     default_tier = cfg.rootcoz.tier_labels.default_tier
     api_labels = [t for t in cfg.digest.tiers if t != default_tier] if cfg.digest.tiers else None
     rootcoz_failed = False
+    both_down = False
 
     own_rootcoz = False
     client: RootcozClient | None = None
@@ -304,6 +324,7 @@ def run_digest(
         if rootcoz_failed:
             builds = fetch_jenkins_builds(cfg, window, jenkins_client)
             if builds is None:
+                both_down = True
                 for target in resolved_targets:
                     mention = ""
                     usergroup = target.slack.usergroup if target.slack is not None else ""
@@ -412,27 +433,76 @@ def run_digest(
         )
 
     posted_any = False
+    delivery_errors: list[str] = []
+    dedup_prefix = "rootcoz-outage" if both_down else "rootcoz-digest"
     slack_results = [tr for tr in target_results if tr.target.slack is not None]
     if slack_results:
         own_slack = slack_client is None
         sc = slack_client or SlackClient(cfg.slack)
+        oldest_ts = datetime(
+            window.date_from.year,
+            window.date_from.month,
+            window.date_from.day,
+            tzinfo=UTC,
+        ).timestamp()
         try:
             for tr in slack_results:
                 assert tr.target.slack is not None
-                logger.info(
-                    "Posting digest to channel %s (team %s)",
-                    tr.target.slack.channel,
-                    tr.target.team,
-                )
+                dedup_id = _digest_dedup_id(window, tr.target.team, prefix=dedup_prefix)
                 try:
-                    sc.post(tr.payload, channel=tr.target.slack.channel)
+                    if isinstance(tr.payload, list):
+                        if sc.already_posted(
+                            tr.target.slack.channel,
+                            dedup_id=dedup_id,
+                            oldest=oldest_ts,
+                        ):
+                            logger.info(
+                                "Skipping already-posted digest for team %r in channel %s (%s)",
+                                tr.target.team,
+                                tr.target.slack.channel,
+                                dedup_id,
+                            )
+                            continue
+                        if both_down:
+                            digest_dedup_id = _digest_dedup_id(window, tr.target.team)
+                            if sc.already_posted(
+                                tr.target.slack.channel,
+                                dedup_id=digest_dedup_id,
+                                oldest=oldest_ts,
+                            ):
+                                logger.info(
+                                    "Skipping outage notice for team %r in channel %s; "
+                                    "weekly digest already posted (%s)",
+                                    tr.target.team,
+                                    tr.target.slack.channel,
+                                    digest_dedup_id,
+                                )
+                                continue
+                    elif cfg.slack.mode == "bot":
+                        logger.warning(
+                            "Duplicate-post protection is unavailable for non-blocks Slack payload "
+                            "(team %r, format=%s)",
+                            tr.target.team,
+                            cfg.message.format,
+                        )
+                    logger.info(
+                        "Posting digest to channel %s (team %s)",
+                        tr.target.slack.channel,
+                        tr.target.team,
+                    )
+                    payload_to_send = _with_block_id(tr.payload, dedup_id)
+                    sc.post(payload_to_send, channel=tr.target.slack.channel)
                     posted_any = True
                 except Exception as exc:
-                    msg = (
+                    logger.exception(
+                        "Failed to post digest for team %r to channel %r",
+                        tr.target.team,
+                        tr.target.slack.channel,
+                    )
+                    delivery_errors.append(
                         f"Failed to post digest for team {tr.target.team!r} "
                         f"to channel {tr.target.slack.channel!r}: {exc}"
                     )
-                    raise RuntimeError(msg) from exc
         finally:
             if own_slack:
                 sc.close()
@@ -506,11 +576,18 @@ def run_digest(
                 )
                 posted_any = True
             except Exception as exc:
-                msg = (
+                logger.exception(
+                    "Failed to send digest email for team %r to %r",
+                    tr.target.team,
+                    tr.target.email.recipients,
+                )
+                delivery_errors.append(
                     f"Failed to send digest email for team {tr.target.team!r} "
                     f"to {tr.target.email.recipients!r}: {exc}"
                 )
-                raise RuntimeError(msg) from exc
+
+    if delivery_errors:
+        raise RuntimeError("; ".join(delivery_errors))
 
     return DigestResult(
         target_results=target_results,
@@ -582,6 +659,7 @@ def _target_results_for_rows(
             all_jobs = filter_rows(all_jobs, cfg)
             all_jobs = [r for r in all_jobs if r.failure_count > 0]
         total_jobs = len(all_jobs)
+        total_failures = sum(r.failure_count for r in all_jobs)
 
         mention = ""
         if cfg.message.include_mentions and usergroup and resolver is not None:
@@ -600,6 +678,7 @@ def _target_results_for_rows(
             "mention": mention,
             "team": target.team,
             "total_jobs": str(total_jobs),
+            "total_failures": str(total_failures),
             "lanes": tier_display,
             "excluded_versions": excl_display,
         }
@@ -610,24 +689,6 @@ def _target_results_for_rows(
                 "celebration_reviewed",
                 **template_vars,
             )
-            max_links = cfg.message.celebration_max_links
-            shown_jobs = all_jobs[:max_links]
-            link_lines: list[str] = []
-            for job in shown_jobs:
-                bundle_part = f" [{job.bundle}]" if job.bundle else ""
-                if job.rootcoz_url:
-                    link_lines.append(f"• {_link(job.job_name, job.rootcoz_url)}{bundle_part}")
-                else:
-                    safe_name = job.job_name.replace("|", "/").replace("<", "").replace(">", "")
-                    link_lines.append(f"• {safe_name}{bundle_part}")
-            if link_lines:
-                celebrate_text += "\n" + "\n".join(link_lines)
-            if len(all_jobs) > max_links:
-                celebrate_text += "\n" + _safe_format(
-                    cfg.message.celebration_more_template,
-                    "celebration_more",
-                    remaining=len(all_jobs) - max_links,
-                )
         else:
             celebrate_text = _safe_format(
                 cfg.message.celebration_no_failures_template,

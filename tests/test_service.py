@@ -1,8 +1,10 @@
 """Tests for digest orchestration (offline rows / API-shaped data)."""
 
 import json
+import logging
 from datetime import date
 
+import httpx
 import pytest
 
 from fakes import FakeRootcozClient, StaticUsergroupResolver
@@ -15,6 +17,9 @@ from rootcoz_slack_digest.models import (
     JenkinsConfig,
     JenkinsMissCheckConfig,
     JobRow,
+    MessageConfig,
+    MessageFormat,
+    SlackConfig,
     SlackTargetConfig,
     Target,
 )
@@ -141,7 +146,7 @@ def test_run_digest_sends_email_when_enabled() -> None:
     assert "tier2-network" in str(fake.sent[0]["html_body"])
 
 
-def test_run_digest_celebration_includes_rootcoz_links() -> None:
+def test_run_digest_celebration_summarizes_jobs_and_failures_without_links() -> None:
     cfg = AppConfig()
     all_jobs = [
         JobRow(
@@ -174,12 +179,13 @@ def test_run_digest_celebration_includes_rootcoz_links() -> None:
     assert result.target_results[0].total_jobs == 2
     assert len(result.target_results[0].celebration_jobs) == 2
     blob = str(result.payload)
-    assert "All" in blob
-    assert "<https://rootcoz.example/results/j1|tier2-network-a> [v4.22.6.rhel9-9]" in blob
-    assert "<https://rootcoz.example/results/j2|tier2-network-b>" in blob
+    assert "All *2* gating jobs (*3* failures) for *network* have been reviewed!" in blob
+    assert "<https://" not in blob
+    assert "tier2-network-a" not in blob
+    assert "tier2-network-b" not in blob
 
 
-def test_run_digest_email_celebration_includes_job_links() -> None:
+def test_run_digest_email_celebration_summarizes_counts_without_links() -> None:
     class FakeEmail:
         def __init__(self) -> None:
             self.sent: list[dict[str, object]] = []
@@ -193,8 +199,8 @@ def test_run_digest_email_celebration_includes_job_links() -> None:
             job_id="j1",
             job_name="tier2-network",
             team="network",
-            failure_count=1,
-            reviewed_count=1,
+            failure_count=3,
+            reviewed_count=3,
             rootcoz_url="https://rootcoz.example/results/j1",
             bundle="v4.22.6.rhel9-9",
         )
@@ -217,11 +223,14 @@ def test_run_digest_email_celebration_includes_job_links() -> None:
     )
     assert result.posted is True
     assert result.target_results[0].total_jobs == 1
+    assert len(result.target_results[0].celebration_jobs) == 1
     html_body = str(fake.sent[0]["html_body"])
-    assert "All" in html_body
-    assert 'href="https://rootcoz.example/results/j1"' in html_body
-    assert "tier2-network" in html_body
-    assert "[v4.22.6.rhel9-9]" in html_body
+    assert (
+        "All <strong>1</strong> gating jobs (<strong>3</strong> failures) "
+        "for <strong>network</strong> have been reviewed!" in html_body
+    )
+    assert "href=" not in html_body
+    assert "tier2-network" not in html_body
 
 
 def test_run_digest_email_celebration_uses_total_jobs() -> None:
@@ -294,6 +303,16 @@ def test_load_example_has_no_html_summary_url() -> None:
 class _FakeSlack:
     def __init__(self) -> None:
         self.posted: list[dict[str, object]] = []
+
+    def already_posted(
+        self,
+        channel: str,
+        *,
+        dedup_id: str,
+        oldest: float | None = None,
+    ) -> bool:
+        del channel, dedup_id, oldest
+        return False
 
     def post(
         self,
@@ -533,14 +552,16 @@ def test_run_digest_celebration_counts_only_failing_jobs() -> None:
     assert result.target_results[0].celebration_jobs == [reviewed_failure]
 
     slack_blob = str(result.payload)
-    assert "All *1*" in slack_blob
-    assert "tier2-network-reviewed" in slack_blob
+    assert "All *1* gating jobs (*2* failures)" in slack_blob
+    assert "<https://" not in slack_blob
+    assert "tier2-network-reviewed" not in slack_blob
     assert "tier2-network-pass-1" not in slack_blob
     assert "tier2-network-pass-2" not in slack_blob
 
     html_body = str(fake_email.sent[0]["html_body"])
-    assert "All <strong>1</strong>" in html_body
-    assert "tier2-network-reviewed" in html_body
+    assert "All <strong>1</strong> gating jobs (<strong>2</strong> failures)" in html_body
+    assert "href=" not in html_body
+    assert "tier2-network-reviewed" not in html_body
     assert "tier2-network-pass-1" not in html_body
     assert "tier2-network-pass-2" not in html_body
 
@@ -702,7 +723,9 @@ def test_run_digest_only_with_failures_flag_celebration_vs_miss_check_inventory(
     assert result.target_results[0].celebration_jobs == [reviewed_failure]
     assert result.rows == []
     blob = str(result.payload)
-    assert "tier2-network-reviewed" in blob
+    assert "All *1* gating jobs (*2* failures)" in blob
+    assert "<https://" not in blob
+    assert "tier2-network-reviewed" not in blob
     assert "tier2-network-passing" not in blob
     assert "missing" not in blob.lower()
 
@@ -784,6 +807,356 @@ def test_run_digest_celebration_falls_back_for_legacy_rootcoz_client() -> None:
     assert result.target_results[0].total_jobs == 1
     assert result.target_results[0].celebration_jobs == [reviewed_failure]
     blob = str(result.payload)
-    assert "All *1*" in blob
-    assert "tier2-network-reviewed" in blob
+    assert "All *1* gating jobs (*2* failures)" in blob
+    assert "<https://" not in blob
+    assert "tier2-network-reviewed" not in blob
     assert "tier2-network-passing" not in blob
+
+
+class _DedupFakeSlack:
+    """Fake Slack client tracking already_posted checks, posted payloads, and injected errors."""
+
+    def __init__(
+        self,
+        *,
+        already_posted_ids: set[tuple[str, str]] | None = None,
+        fail_post_channels: dict[str, Exception] | None = None,
+        fail_check_channels: dict[str, Exception] | None = None,
+    ) -> None:
+        self.already_posted_ids = already_posted_ids or set()
+        self.fail_post_channels = fail_post_channels or {}
+        self.fail_check_channels = fail_check_channels or {}
+        self.checked: list[dict[str, object]] = []
+        self.posted: list[dict[str, object]] = []
+
+    def already_posted(
+        self,
+        channel: str,
+        *,
+        dedup_id: str,
+        oldest: float | None = None,
+    ) -> bool:
+        self.checked.append({"channel": channel, "dedup_id": dedup_id, "oldest": oldest})
+        if channel in self.fail_check_channels:
+            raise self.fail_check_channels[channel]
+        return (channel, dedup_id) in self.already_posted_ids
+
+    def post(
+        self,
+        payload: list[dict[str, object]] | str,
+        *,
+        channel: str | None = None,
+    ) -> None:
+        if channel and channel in self.fail_post_channels:
+            raise self.fail_post_channels[channel]
+        self.posted.append({"payload": payload, "channel": channel})
+
+
+def test_run_digest_attaches_deterministic_block_id_without_mutating_payload() -> None:
+    fake_slack = _DedupFakeSlack()
+    rows = [
+        JobRow(
+            job_id="j1",
+            job_name="tier2-network",
+            tier="gating",
+            team="network",
+            failure_count=2,
+            reviewed_count=0,
+            jenkins_url="https://jenkins.example/job/tier2-network/1/",
+            rootcoz_url="https://rootcoz.example/results/j1",
+        )
+    ]
+
+    result = run_digest(
+        AppConfig(),
+        dry_run=False,
+        date_from=date(2026, 7, 27),
+        date_to=date(2026, 8, 2),
+        rows=rows,
+        targets=[_slack_target("network")],
+        usergroup_resolver=StaticUsergroupResolver({"network-qe": "S42"}),
+        slack_client=fake_slack,  # type: ignore[arg-type]
+    )
+
+    expected_id = "rootcoz-digest:2026-07-27:2026-08-02:network"
+    assert result.posted is True
+    assert len(fake_slack.checked) == 1
+    assert fake_slack.checked[0]["channel"] == "Cnetwork"
+    assert fake_slack.checked[0]["dedup_id"] == expected_id
+    assert len(fake_slack.posted) == 1
+
+    sent_payload = fake_slack.posted[0]["payload"]
+    assert isinstance(sent_payload, list)
+    assert sent_payload[0]["block_id"] == expected_id
+
+    # TargetResult.payload must not be mutated with block_id.
+    original_payload = result.target_results[0].payload
+    assert isinstance(original_payload, list)
+    assert "block_id" not in original_payload[0]
+
+
+def test_run_digest_skips_post_when_already_posted() -> None:
+    expected_id = "rootcoz-digest:2026-07-27:2026-08-02:network"
+    fake_slack = _DedupFakeSlack(already_posted_ids={("Cnetwork", expected_id)})
+
+    result = run_digest(
+        AppConfig(),
+        dry_run=False,
+        date_from=date(2026, 7, 27),
+        date_to=date(2026, 8, 2),
+        rows=[],
+        targets=[_slack_target("network")],
+        usergroup_resolver=StaticUsergroupResolver({"network-qe": "S42"}),
+        slack_client=fake_slack,  # type: ignore[arg-type]
+    )
+
+    assert result.posted is False
+    assert fake_slack.posted == []
+    assert len(fake_slack.checked) == 1
+    assert fake_slack.checked[0]["dedup_id"] == expected_id
+
+
+def test_run_digest_two_teams_sharing_channel_get_distinct_block_ids() -> None:
+    team1_id = "rootcoz-digest:2026-07-27:2026-08-02:network"
+    team2_id = "rootcoz-digest:2026-07-27:2026-08-02:storage"
+    fake_slack = _DedupFakeSlack(already_posted_ids={("Cshared", team1_id)})
+    targets = [
+        Target(team="network", slack=SlackTargetConfig(channel="Cshared")),
+        Target(team="storage", slack=SlackTargetConfig(channel="Cshared")),
+    ]
+
+    result = run_digest(
+        AppConfig(),
+        dry_run=False,
+        date_from=date(2026, 7, 27),
+        date_to=date(2026, 8, 2),
+        rows=[],
+        targets=targets,
+        slack_client=fake_slack,  # type: ignore[arg-type]
+    )
+
+    assert result.posted is True
+    assert [c["dedup_id"] for c in fake_slack.checked] == [team1_id, team2_id]
+    assert len(fake_slack.posted) == 1
+    posted_payload = fake_slack.posted[0]["payload"]
+    assert isinstance(posted_payload, list)
+    assert posted_payload[0]["block_id"] == team2_id
+
+
+@pytest.mark.parametrize("failure_stage", ["post", "already_posted"])
+def test_run_digest_isolates_per_team_slack_errors_and_raises_summary(
+    failure_stage: str,
+) -> None:
+    err = RuntimeError("Slack API error: channel_not_found")
+    fake_slack = _DedupFakeSlack(
+        fail_post_channels={"Cteam1": err} if failure_stage == "post" else None,
+        fail_check_channels={"Cteam1": err} if failure_stage == "already_posted" else None,
+    )
+    targets = [
+        Target(team="team1", slack=SlackTargetConfig(channel="Cteam1")),
+        Target(team="team2", slack=SlackTargetConfig(channel="Cteam2")),
+    ]
+
+    with pytest.raises(RuntimeError, match="team1.*Cteam1.*channel_not_found"):
+        run_digest(
+            AppConfig(),
+            dry_run=False,
+            date_from=date(2026, 7, 27),
+            date_to=date(2026, 8, 2),
+            rows=[],
+            targets=targets,
+            slack_client=fake_slack,  # type: ignore[arg-type]
+        )
+
+    assert len(fake_slack.posted) == 1
+    assert fake_slack.posted[0]["channel"] == "Cteam2"
+    posted_payload = fake_slack.posted[0]["payload"]
+    assert isinstance(posted_payload, list)
+    assert posted_payload[0]["block_id"] == "rootcoz-digest:2026-07-27:2026-08-02:team2"
+
+
+class _FailingRootcoz:
+    def fetch_job_rows(self, *args: object, **kwargs: object) -> list[JobRow]:
+        del args, kwargs
+        raise httpx.ConnectError("rootcoz unavailable")
+
+    def close(self) -> None:
+        pass
+
+
+class _FailingJenkins:
+    def fetch_builds_in_window(self, window: object) -> list[JenkinsBuildRef]:
+        del window
+        raise RuntimeError("jenkins unavailable")
+
+    def close(self) -> None:
+        pass
+
+
+def test_run_digest_both_down_uses_outage_block_id_so_recovery_is_not_skipped() -> None:
+    cfg = AppConfig(
+        jenkins=JenkinsConfig(
+            url="https://jenkins.example",
+            user="u",
+            token="t",
+            miss_check=JenkinsMissCheckConfig(enabled=True, fallback_when_rootcoz_down=True),
+        )
+    )
+    fake_slack = _DedupFakeSlack()
+    targets = [_slack_target("network")]
+
+    outage_res = run_digest(
+        cfg,
+        dry_run=False,
+        date_from=date(2026, 7, 27),
+        date_to=date(2026, 8, 2),
+        targets=targets,
+        usergroup_resolver=StaticUsergroupResolver({"network-qe": "S42"}),
+        rootcoz_client=_FailingRootcoz(),  # type: ignore[arg-type]
+        jenkins_client=_FailingJenkins(),  # type: ignore[arg-type]
+        slack_client=fake_slack,  # type: ignore[arg-type]
+    )
+
+    outage_id = "rootcoz-outage:2026-07-27:2026-08-02:network"
+    digest_id = "rootcoz-digest:2026-07-27:2026-08-02:network"
+    assert outage_res.posted is True
+    assert len(fake_slack.posted) == 1
+    outage_payload = fake_slack.posted[0]["payload"]
+    assert isinstance(outage_payload, list)
+    assert outage_payload[0]["block_id"] == outage_id
+
+    # Simulate the outage notice living in Slack channel history; healthy recovery must still post.
+    fake_slack.already_posted_ids.add(("Cnetwork", outage_id))
+    recovery_res = run_digest(
+        AppConfig(),
+        dry_run=False,
+        date_from=date(2026, 7, 27),
+        date_to=date(2026, 8, 2),
+        rows=[],
+        targets=targets,
+        usergroup_resolver=StaticUsergroupResolver({"network-qe": "S42"}),
+        slack_client=fake_slack,  # type: ignore[arg-type]
+    )
+
+    assert recovery_res.posted is True
+    assert len(fake_slack.posted) == 2
+    recovery_payload = fake_slack.posted[1]["payload"]
+    assert isinstance(recovery_payload, list)
+    assert recovery_payload[0]["block_id"] == digest_id
+    assert [c["dedup_id"] for c in fake_slack.checked] == [outage_id, digest_id, digest_id]
+
+
+def test_run_digest_both_down_skips_outage_notice_when_digest_already_posted() -> None:
+    cfg = AppConfig(
+        jenkins=JenkinsConfig(
+            url="https://jenkins.example",
+            user="u",
+            token="t",
+            miss_check=JenkinsMissCheckConfig(enabled=True, fallback_when_rootcoz_down=True),
+        )
+    )
+    outage_id = "rootcoz-outage:2026-07-27:2026-08-02:network"
+    digest_id = "rootcoz-digest:2026-07-27:2026-08-02:network"
+    fake_slack = _DedupFakeSlack(already_posted_ids={("Cnetwork", digest_id)})
+
+    res = run_digest(
+        cfg,
+        dry_run=False,
+        date_from=date(2026, 7, 27),
+        date_to=date(2026, 8, 2),
+        targets=[_slack_target("network")],
+        usergroup_resolver=StaticUsergroupResolver({"network-qe": "S42"}),
+        rootcoz_client=_FailingRootcoz(),  # type: ignore[arg-type]
+        jenkins_client=_FailingJenkins(),  # type: ignore[arg-type]
+        slack_client=fake_slack,  # type: ignore[arg-type]
+    )
+
+    assert res.posted is False
+    assert fake_slack.posted == []
+    assert [c["dedup_id"] for c in fake_slack.checked] == [outage_id, digest_id]
+
+
+@pytest.mark.parametrize("msg_format", [MessageFormat.PLAIN, MessageFormat.MRKDWN])
+def test_run_digest_warns_when_non_blocks_payload_in_bot_mode(
+    msg_format: MessageFormat,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    cfg = AppConfig(
+        slack=SlackConfig(mode="bot"),
+        message=MessageConfig(format=msg_format),
+    )
+    fake_slack = _DedupFakeSlack()
+
+    with caplog.at_level(logging.WARNING, logger="rootcoz_slack_digest.service"):
+        result = run_digest(
+            cfg,
+            dry_run=False,
+            date_from=date(2026, 7, 27),
+            date_to=date(2026, 8, 2),
+            rows=[],
+            targets=[_slack_target("network")],
+            usergroup_resolver=StaticUsergroupResolver({"network-qe": "S42"}),
+            slack_client=fake_slack,  # type: ignore[arg-type]
+        )
+
+    assert result.posted is True
+    assert fake_slack.checked == []
+    assert len(fake_slack.posted) == 1
+    assert any(
+        "Duplicate-post protection is unavailable" in rec.getMessage()
+        and "network" in rec.getMessage()
+        for rec in caplog.records
+    )
+
+
+def test_run_digest_isolates_combined_slack_and_email_failures() -> None:
+    class _SelectiveFailEmail:
+        def __init__(self, fail_recipients: dict[str, Exception]) -> None:
+            self._fail_recipients = fail_recipients
+            self.sent: list[dict[str, object]] = []
+
+        def send(self, **kwargs: object) -> None:
+            recipients = kwargs.get("recipients")
+            assert isinstance(recipients, list)
+            for addr in recipients:
+                if isinstance(addr, str) and addr in self._fail_recipients:
+                    raise self._fail_recipients[addr]
+            self.sent.append(kwargs)
+
+    fake_slack = _DedupFakeSlack(
+        fail_post_channels={"CteamA": RuntimeError("Slack API error: channel_not_found")}
+    )
+    fake_email = _SelectiveFailEmail(
+        fail_recipients={"teamB@example.com": RuntimeError("SMTP 550 mailbox unavailable")}
+    )
+    targets = [
+        Target(
+            team="teamA",
+            slack=SlackTargetConfig(channel="CteamA"),
+            email=EmailTargetConfig(recipients=["teamA@example.com"]),
+        ),
+        Target(
+            team="teamB",
+            slack=SlackTargetConfig(channel="CteamB"),
+            email=EmailTargetConfig(recipients=["teamB@example.com"]),
+        ),
+    ]
+
+    with pytest.raises(RuntimeError) as exc_info:
+        run_digest(
+            AppConfig(email=EmailConfig(enabled=True)),
+            dry_run=False,
+            date_from=date(2026, 7, 27),
+            date_to=date(2026, 8, 2),
+            rows=[],
+            targets=targets,
+            slack_client=fake_slack,  # type: ignore[arg-type]
+            email_client=fake_email,  # type: ignore[arg-type]
+        )
+
+    err_msg = str(exc_info.value)
+    assert "teamA" in err_msg and "channel_not_found" in err_msg
+    assert "teamB" in err_msg and "SMTP 550 mailbox unavailable" in err_msg
+    # Remaining deliveries succeeded despite failures on other teams/channels.
+    assert [p["channel"] for p in fake_slack.posted] == ["CteamB"]
+    assert [s["recipients"] for s in fake_email.sent] == [["teamA@example.com"]]

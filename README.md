@@ -100,21 +100,40 @@ server-side plus client-side `failure_count > 0` filtering as defense-in-depth; 
 `SUCCESS` jobs recorded in rootcoz are excluded from digest tables and celebration counts).
 When a team has zero unreviewed failures, a **celebration** message is posted instead:
 - **Zero failures this week** — no failed rootcoz jobs (`failure_count > 0`) for that team
-- **All N failures reviewed** — failed rootcoz jobs existed and all were reviewed
+- **All failures reviewed** — failed rootcoz jobs existed and all were reviewed;
+  `celebration_reviewed_template` summarizes totals via `{total_jobs}` and
+  `{total_failures}` (no per-job links)
 Celebration templates (`celebration_no_failures_template`,
 `celebration_reviewed_template`) are configurable under `[message]`.
 Team strings must exactly match rootcoz job metadata.
 If jobs exist but no team matches any `TARGETS` entry, the run fails with an error (likely a team name mismatch in config).
 Dry-run prints `(no matching targets to render)` when nothing matches.
 Multi-target Slack routing requires `slack.mode = "bot"`; webhook mode supports at most one `TARGETS` entry with Slack.
+Slack posting is isolated per team: if one channel fails, the error is logged
+and remaining teams still receive their digest (the run then exits non-zero).
+In bot mode with `message.format = "blocks"`, duplicate-post protection tags
+the digest's first block with a deterministic `block_id` per `(week, team)` and
+checks `conversations.history` before posting, so retries/re-runs never
+double-post (`mrkdwn`/`plain` payloads and webhook mode have no `block_id`
+dedup). The history check degrades gracefully — a warning is logged and the
+digest still posts — when the bot lacks `channels:history`/`groups:history`
+(`missing_scope`/`not_in_channel`), and the scan stops after 10 pages
+(~2,000 messages), treating the digest as not posted. Outage notices use a
+separate `rootcoz-outage` `block_id` prefix, so they never block a recovery
+re-run of the real digest.
 
-Requires Slack bot scopes: `chat:write`, `usergroups:read`.
+Requires Slack bot scopes: `chat:write`, `usergroups:read`,
+`channels:history`, `groups:history` (history scopes power duplicate-post
+detection in public/private channels).
 
 ## Deploy (OpenShift)
 
 Manifests under `deploy/` target namespace `REPLACE_NAMESPACE`.
 The CronJob installs the package from the **public** GitHub repo via
-`git+https` (no `GITHUB_TOKEN` required).
+`git+https` (no `GITHUB_TOKEN` required). `deploy/cronjob.yaml` disables
+automatic retries (`backoffLimit: 0`, `restartPolicy: Never`); manual re-runs are safe for Slack targets in bot mode with `blocks` format
+because duplicate-post protection skips already-delivered Slack digests
+(email delivery has no dedup and will re-send on manual re-runs).
 
 | Source | Keys |
 |--------|------|

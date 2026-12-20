@@ -23,7 +23,8 @@ Bearer auth → GET /api/dashboard/filtered → format message → Slack and/or 
 
 No HTML summary URLs. When a team has zero unreviewed failures, a celebration
 message is posted instead of a digest table — either "Zero failures this week"
-or "All N failures reviewed". Templates live under `[message]`.
+or "All failures reviewed", a totals-only summary via `{total_jobs}` and
+`{total_failures}` (no per-job links or lists). Templates live under `[message]`.
 
 ### Optional Jenkins miss-check (Slack)
 
@@ -72,13 +73,20 @@ Jenkins credentials: `JENKINS_USER` / `JENKINS_TOKEN` (Secret). Non-secrets:
   both send `test_result=has_failures` server-side and retain client-side
   `failure_count > 0` filtering as defense-in-depth for older rootcoz servers,
   excluding `SUCCESS`/zero-failure builds from digest tables (Slack and email) and
-  celebration counts/job lists. Unfiltered presence inventory queries for Jenkins
+  celebration totals (`{total_jobs}`, `{total_failures}`). Unfiltered presence inventory queries for Jenkins
   miss-check omit both `review_status` and `test_result` and retain
   `failure_count == 0` builds.
 - **Job links:** rootcoz `/results/{job_id}`; Jenkins URLs from the API response
   (`jenkins_url` / `build_url`)
 - **Routing:** `TARGETS` JSON maps each team to optional Slack (`channel` + `usergroup`)
   and/or email (`recipients` + optional `cc`)
+- **Duplicate-post protection & isolation (bot mode):** with `blocks` format the
+  digest's first block carries a deterministic `block_id` per `(week, team)` and
+  `conversations.history` is checked before posting (degrades with a warning if
+  the bot lacks `channels:history`/`groups:history` or the 10-page,
+  ~2,000-message scan cap is hit), so retries/re-runs never double-post;
+  per-team posting errors are logged and remaining teams still receive their
+  digest, with the run exiting non-zero if any post failed
 
 ## Configurability
 

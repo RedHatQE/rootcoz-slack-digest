@@ -14,13 +14,13 @@ spec:
   failedJobsHistoryLimit: 3
   jobTemplate:
     spec:
-      backoffLimit: 2
+      backoffLimit: 0
       template:
         metadata:
           labels:
             app: rootcoz-slack-digest
         spec:
-          restartPolicy: OnFailure
+          restartPolicy: Never
           containers:
             - name: digest
               image: registry.access.redhat.com/ubi9/python-314:latest

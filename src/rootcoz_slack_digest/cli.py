@@ -73,6 +73,8 @@ def run_cmd(
             n_jobs = len(result.all_rows)
             n_targets = len(result.target_results)
             typer.echo(f"Posted digest ({n_jobs} jobs, {n_targets} targets).")
+        elif result.target_results:
+            typer.echo("Nothing posted (all targets already posted or skipped).")
         else:
             typer.echo("No failures in window — nothing posted.")
 
