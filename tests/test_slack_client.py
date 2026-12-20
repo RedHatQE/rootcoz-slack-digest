@@ -134,9 +134,7 @@ def test_already_posted_caches_channel_history_and_tracks_posted_blocks() -> Non
     assert history_calls == 1
 
 
-def test_already_posted_warns_when_pagination_cap_reached(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
+def test_already_posted_raises_when_pagination_cap_reached() -> None:
     calls = 0
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -153,21 +151,16 @@ def test_already_posted_warns_when_pagination_cap_reached(
         )
 
     client = _make_client(handler)
-    with caplog.at_level(logging.WARNING, logger="rootcoz_slack_digest.slack_client"):
-        assert client.already_posted("C123", dedup_id="rootcoz-digest:missing") is False
+    with pytest.raises(
+        RuntimeError,
+        match=r"C123.*50-page cap.*rootcoz-digest:missing",
+    ):
+        client.already_posted("C123", dedup_id="rootcoz-digest:missing")
 
-    assert calls == 10
-    assert any(
-        "10 pages" in rec.getMessage()
-        and "C123" in rec.getMessage()
-        and "rootcoz-digest:missing" in rec.getMessage()
-        for rec in caplog.records
-    )
+    assert calls == 50
 
 
-def test_already_posted_warns_on_cached_truncated_history_for_missing_team(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
+def test_already_posted_raises_on_cached_truncated_history_for_missing_team() -> None:
     calls = 0
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -185,26 +178,18 @@ def test_already_posted_warns_on_cached_truncated_history_for_missing_team(
         )
 
     client = _make_client(handler)
-    with caplog.at_level(logging.WARNING, logger="rootcoz_slack_digest.slack_client"):
-        assert (
-            client.already_posted("C123", dedup_id="rootcoz-digest:team1", oldest=1785110400.0)
-            is True
-        )
-        assert calls == 10
-        assert caplog.records == []
-
-        assert (
-            client.already_posted("C123", dedup_id="rootcoz-digest:team2", oldest=1785110400.0)
-            is False
-        )
-
-    assert calls == 10
-    assert len(caplog.records) == 1
     assert (
-        "10 pages" in caplog.records[0].getMessage()
-        and "C123" in caplog.records[0].getMessage()
-        and "rootcoz-digest:team2" in caplog.records[0].getMessage()
+        client.already_posted("C123", dedup_id="rootcoz-digest:team1", oldest=1785110400.0) is True
     )
+    assert calls == 50
+
+    with pytest.raises(
+        RuntimeError,
+        match=r"C123.*50-page cap.*rootcoz-digest:team2",
+    ):
+        client.already_posted("C123", dedup_id="rootcoz-digest:team2", oldest=1785110400.0)
+
+    assert calls == 50
 
 
 @pytest.mark.parametrize(

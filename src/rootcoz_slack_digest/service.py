@@ -7,10 +7,12 @@ import json
 import logging
 import os
 from datetime import UTC, date, datetime
+from pathlib import Path
 
 import httpx
 from pydantic import ValidationError
 
+from rootcoz_slack_digest.delivery_state import DeliveryState
 from rootcoz_slack_digest.digest_result import DigestResult, TargetResult
 from rootcoz_slack_digest.email_client import EmailClient
 from rootcoz_slack_digest.email_format import format_celebration_html, format_digest_html
@@ -56,6 +58,11 @@ def apply_env_overrides(config: AppConfig) -> AppConfig:
     """Overlay standard env vars onto config (secrets + URLs)."""
     from urllib.parse import urlparse
 
+    digest = config.digest.model_copy(
+        update={
+            "state_file": os.environ.get("DIGEST_STATE_FILE", config.digest.state_file).strip(),
+        }
+    )
     rootcoz = config.rootcoz.model_copy(
         update={
             "url": os.environ.get("ROOTCOZ_URL", config.rootcoz.url).strip(),
@@ -96,7 +103,9 @@ def apply_env_overrides(config: AppConfig) -> AppConfig:
             "miss_check": miss,
         }
     )
-    return config.model_copy(update={"rootcoz": rootcoz, "slack": slack, "jenkins": jenkins})
+    return config.model_copy(
+        update={"digest": digest, "rootcoz": rootcoz, "slack": slack, "jenkins": jenkins}
+    )
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -144,6 +153,16 @@ def _with_block_id(
     if isinstance(payload, list) and payload:
         return [{**payload[0], "block_id": block_id}, *payload[1:]]
     return payload
+
+
+def _record_state(state: DeliveryState | None, key: str, *, context: str) -> None:
+    """Persist ``key`` to ``state`` without turning state I/O errors into delivery errors."""
+    if state is None:
+        return
+    try:
+        state.mark_sent(key)
+    except OSError:
+        logger.exception("Failed to persist delivery state (%s) for key %s", context, key)
 
 
 def _target_label(target: Target) -> str:
@@ -432,6 +451,7 @@ def run_digest(
             posted=False,
         )
 
+    state = DeliveryState(Path(cfg.digest.state_file)) if cfg.digest.state_file else None
     posted_any = False
     delivery_errors: list[str] = []
     dedup_prefix = "rootcoz-outage" if both_down else "rootcoz-digest"
@@ -439,23 +459,50 @@ def run_digest(
     if slack_results:
         own_slack = slack_client is None
         sc = slack_client or SlackClient(cfg.slack)
+        today = datetime.now(UTC).date()
+        oldest_date = window.date_to if today > window.date_to else min(window.date_from, today)
         oldest_ts = datetime(
-            window.date_from.year,
-            window.date_from.month,
-            window.date_from.day,
+            oldest_date.year,
+            oldest_date.month,
+            oldest_date.day,
             tzinfo=UTC,
         ).timestamp()
         try:
             for tr in slack_results:
                 assert tr.target.slack is not None
                 dedup_id = _digest_dedup_id(window, tr.target.team, prefix=dedup_prefix)
+                slack_state_key = f"slack:{dedup_id}:{tr.target.slack.channel}"
+                digest_dedup_id = _digest_dedup_id(window, tr.target.team) if both_down else ""
+                digest_state_key = (
+                    f"slack:{digest_dedup_id}:{tr.target.slack.channel}" if both_down else ""
+                )
                 try:
+                    if state is not None:
+                        if state.is_sent(slack_state_key):
+                            logger.info(
+                                "Skipping already-posted digest for team %r in channel %s "
+                                "via state file (%s)",
+                                tr.target.team,
+                                tr.target.slack.channel,
+                                slack_state_key,
+                            )
+                            continue
+                        if both_down and state.is_sent(digest_state_key):
+                            logger.info(
+                                "Skipping outage notice for team %r in channel %s "
+                                "via state file; weekly digest already posted (%s)",
+                                tr.target.team,
+                                tr.target.slack.channel,
+                                digest_state_key,
+                            )
+                            continue
                     if isinstance(tr.payload, list):
                         if sc.already_posted(
                             tr.target.slack.channel,
                             dedup_id=dedup_id,
                             oldest=oldest_ts,
                         ):
+                            _record_state(state, slack_state_key, context="slack backfill")
                             logger.info(
                                 "Skipping already-posted digest for team %r in channel %s (%s)",
                                 tr.target.team,
@@ -463,22 +510,21 @@ def run_digest(
                                 dedup_id,
                             )
                             continue
-                        if both_down:
-                            digest_dedup_id = _digest_dedup_id(window, tr.target.team)
-                            if sc.already_posted(
+                        if both_down and sc.already_posted(
+                            tr.target.slack.channel,
+                            dedup_id=digest_dedup_id,
+                            oldest=oldest_ts,
+                        ):
+                            _record_state(state, digest_state_key, context="slack backfill")
+                            logger.info(
+                                "Skipping outage notice for team %r in channel %s; "
+                                "weekly digest already posted (%s)",
+                                tr.target.team,
                                 tr.target.slack.channel,
-                                dedup_id=digest_dedup_id,
-                                oldest=oldest_ts,
-                            ):
-                                logger.info(
-                                    "Skipping outage notice for team %r in channel %s; "
-                                    "weekly digest already posted (%s)",
-                                    tr.target.team,
-                                    tr.target.slack.channel,
-                                    digest_dedup_id,
-                                )
-                                continue
-                    elif cfg.slack.mode == "bot":
+                                digest_dedup_id,
+                            )
+                            continue
+                    elif cfg.slack.mode == "bot" and state is None:
                         logger.warning(
                             "Duplicate-post protection is unavailable for non-blocks Slack payload "
                             "(team %r, format=%s)",
@@ -503,6 +549,8 @@ def run_digest(
                         f"Failed to post digest for team {tr.target.team!r} "
                         f"to channel {tr.target.slack.channel!r}: {exc}"
                     )
+                else:
+                    _record_state(state, slack_state_key, context="slack post")
         finally:
             if own_slack:
                 sc.close()
@@ -512,6 +560,18 @@ def run_digest(
         tiers = cfg.digest.tiers or None
         for tr in target_results:
             if tr.target.email is None:
+                continue
+            email_state_key = (
+                f"email:{window.date_from.isoformat()}:{window.date_to.isoformat()}:"
+                f"{tr.target.team}:{','.join(sorted(tr.target.email.recipients))}"
+            )
+            if state is not None and state.is_sent(email_state_key):
+                logger.info(
+                    "Skipping already-sent digest email for team %r to %s via state file (%s)",
+                    tr.target.team,
+                    ", ".join(tr.target.email.recipients),
+                    email_state_key,
+                )
                 continue
             tier_display = ", ".join(cfg.digest.tiers) if cfg.digest.tiers else "all"
             subject = _safe_format(
@@ -585,6 +645,8 @@ def run_digest(
                     f"Failed to send digest email for team {tr.target.team!r} "
                     f"to {tr.target.email.recipients!r}: {exc}"
                 )
+            else:
+                _record_state(state, email_state_key, context="email send")
 
     if delivery_errors:
         raise RuntimeError("; ".join(delivery_errors))

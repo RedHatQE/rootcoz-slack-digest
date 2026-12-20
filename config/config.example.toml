@@ -6,8 +6,8 @@
 # Keep deploy/cronjob.yaml spec.schedule in sync with this value.
 # Note: schedule.cron is a sync marker for deploy/cronjob.yaml; timezone is unused.
 # week_start: sunday → last complete Sun–Sat; monday → last complete Mon–Sun.
-cron = "0 10 * * 0"
-timezone = "Asia/Jerusalem"
+cron = "0 13 * * 0"
+timezone = "UTC"
 week_start = "sunday"
 
 [digest]
@@ -34,6 +34,7 @@ exclude_versions = ["4.99", "5.99"]
 # Only include jobs whose tags contain at least one of these values.
 # Empty = no filter. Example: filter by trigger source.
 include_tags = []
+# state_file = ""  # Optional JSON file (or DIGEST_STATE_FILE env) on a PVC to track sent digests per (week, team)
 
 [message]
 format = "blocks" # blocks | mrkdwn | plain

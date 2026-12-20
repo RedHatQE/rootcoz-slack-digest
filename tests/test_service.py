@@ -2,12 +2,16 @@
 
 import json
 import logging
-from datetime import date
+from datetime import UTC, date, datetime, tzinfo
+from pathlib import Path
+from typing import Self
 
 import httpx
 import pytest
 
+import rootcoz_slack_digest.service as service_module
 from fakes import FakeRootcozClient, StaticUsergroupResolver
+from rootcoz_slack_digest.delivery_state import DeliveryState
 from rootcoz_slack_digest.jenkins_client import JenkinsBuildRef
 from rootcoz_slack_digest.models import (
     AppConfig,
@@ -23,7 +27,7 @@ from rootcoz_slack_digest.models import (
     SlackTargetConfig,
     Target,
 )
-from rootcoz_slack_digest.service import _load_targets, run_digest
+from rootcoz_slack_digest.service import _load_targets, apply_env_overrides, run_digest
 
 
 def _slack_target(team: str = "network") -> Target:
@@ -293,7 +297,7 @@ def test_load_example_has_no_html_summary_url() -> None:
 
     cfg = load_config(Path(__file__).resolve().parents[1] / "config" / "config.example.toml")
     assert "rootcause_summary_url" not in type(cfg.digest).model_fields
-    assert cfg.schedule.cron == "0 10 * * 0"
+    assert cfg.schedule.cron == "0 13 * * 0"
     assert "job_name" in [c.value for c in cfg.digest.columns]
     assert cfg.rootcoz.field_map.team == "metadata.team"
     assert "gating" in cfg.rootcoz.tier_labels.labels
@@ -1160,3 +1164,304 @@ def test_run_digest_isolates_combined_slack_and_email_failures() -> None:
     # Remaining deliveries succeeded despite failures on other teams/channels.
     assert [p["channel"] for p in fake_slack.posted] == ["CteamB"]
     assert [s["recipients"] for s in fake_email.sent] == [["teamA@example.com"]]
+
+
+def test_apply_env_overrides_sets_trimmed_state_file(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DIGEST_STATE_FILE", "  /data/sent.json \n")
+    updated = apply_env_overrides(AppConfig())
+    assert updated.digest.state_file == "/data/sent.json"
+
+
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_run_digest_dry_run_skips_state_file(tmp_path: Path, corrupt: bool) -> None:
+    state_file = tmp_path / "sent.json"
+    if corrupt:
+        state_file.write_text("{corrupt", encoding="utf-8")
+
+    cfg = AppConfig(digest=DigestConfig(state_file=str(state_file)))
+    result = run_digest(
+        cfg,
+        dry_run=True,
+        date_from=date(2026, 7, 27),
+        date_to=date(2026, 8, 2),
+        rows=[],
+        targets=[_slack_target("network")],
+        usergroup_resolver=StaticUsergroupResolver({"network-qe": "S42"}),
+    )
+
+    assert result.posted is False
+    if corrupt:
+        assert state_file.read_text(encoding="utf-8") == "{corrupt"
+    else:
+        assert not state_file.exists()
+
+
+def test_run_digest_state_file_skips_slack_and_email_on_rerun(tmp_path: Path) -> None:
+    state_file = tmp_path / "sent.json"
+    cfg = AppConfig(
+        digest=DigestConfig(state_file=str(state_file)),
+        email=EmailConfig(enabled=True),
+    )
+    targets = [_slack_and_email_target("network")]
+
+    slack1 = _DedupFakeSlack()
+    email1 = _FakeEmail()
+    first = run_digest(
+        cfg,
+        dry_run=False,
+        date_from=date(2026, 7, 27),
+        date_to=date(2026, 8, 2),
+        rows=[],
+        targets=targets,
+        usergroup_resolver=StaticUsergroupResolver({"network-qe": "S42"}),
+        slack_client=slack1,  # type: ignore[arg-type]
+        email_client=email1,  # type: ignore[arg-type]
+    )
+    assert first.posted is True
+    assert len(slack1.checked) == 1
+    assert len(slack1.posted) == 1
+    assert len(email1.sent) == 1
+
+    # Fresh Slack/email fakes with empty history: Layer 1 state skips both with 0 Slack lookups.
+    slack2 = _DedupFakeSlack()
+    email2 = _FakeEmail()
+    second = run_digest(
+        cfg,
+        dry_run=False,
+        date_from=date(2026, 7, 27),
+        date_to=date(2026, 8, 2),
+        rows=[],
+        targets=targets,
+        usergroup_resolver=StaticUsergroupResolver({"network-qe": "S42"}),
+        slack_client=slack2,  # type: ignore[arg-type]
+        email_client=email2,  # type: ignore[arg-type]
+    )
+    assert second.posted is False
+    assert slack2.checked == []
+    assert slack2.posted == []
+    assert email2.sent == []
+
+
+def test_run_digest_layer2_hit_backfills_state_file(tmp_path: Path) -> None:
+    state_file = tmp_path / "sent.json"
+    cfg = AppConfig(digest=DigestConfig(state_file=str(state_file)))
+    expected_id = "rootcoz-digest:2026-07-27:2026-08-02:network"
+    state_key = f"slack:{expected_id}:Cnetwork"
+
+    slack1 = _DedupFakeSlack(already_posted_ids={("Cnetwork", expected_id)})
+    first = run_digest(
+        cfg,
+        dry_run=False,
+        date_from=date(2026, 7, 27),
+        date_to=date(2026, 8, 2),
+        rows=[],
+        targets=[_slack_target("network")],
+        usergroup_resolver=StaticUsergroupResolver({"network-qe": "S42"}),
+        slack_client=slack1,  # type: ignore[arg-type]
+    )
+    assert first.posted is False
+    assert slack1.posted == []
+    assert len(slack1.checked) == 1
+    assert DeliveryState(state_file).is_sent(state_key) is True
+
+    # Subsequent run skips locally without calling already_posted.
+    slack2 = _DedupFakeSlack()
+    second = run_digest(
+        cfg,
+        dry_run=False,
+        date_from=date(2026, 7, 27),
+        date_to=date(2026, 8, 2),
+        rows=[],
+        targets=[_slack_target("network")],
+        usergroup_resolver=StaticUsergroupResolver({"network-qe": "S42"}),
+        slack_client=slack2,  # type: ignore[arg-type]
+    )
+    assert second.posted is False
+    assert slack2.checked == []
+    assert slack2.posted == []
+
+
+def test_run_digest_state_file_fills_gap_after_partial_failure(tmp_path: Path) -> None:
+    state_file = tmp_path / "sent.json"
+    cfg = AppConfig(digest=DigestConfig(state_file=str(state_file)))
+    targets = [
+        Target(team="teamA", slack=SlackTargetConfig(channel="CteamA")),
+        Target(team="teamB", slack=SlackTargetConfig(channel="CteamB")),
+    ]
+    key_a = "slack:rootcoz-digest:2026-07-27:2026-08-02:teamA:CteamA"
+    key_b = "slack:rootcoz-digest:2026-07-27:2026-08-02:teamB:CteamB"
+
+    slack1 = _DedupFakeSlack(
+        fail_post_channels={"CteamB": RuntimeError("Slack API error: channel_not_found")}
+    )
+    with pytest.raises(RuntimeError, match="teamB.*CteamB.*channel_not_found"):
+        run_digest(
+            cfg,
+            dry_run=False,
+            date_from=date(2026, 7, 27),
+            date_to=date(2026, 8, 2),
+            rows=[],
+            targets=targets,
+            slack_client=slack1,  # type: ignore[arg-type]
+        )
+
+    assert [p["channel"] for p in slack1.posted] == ["CteamA"]
+    state_after_run1 = DeliveryState(state_file)
+    assert state_after_run1.is_sent(key_a) is True
+    assert state_after_run1.is_sent(key_b) is False
+
+    # Run 2 with fresh Slack client (no history): teamA skipped via state_file, only teamB posted.
+    slack2 = _DedupFakeSlack()
+    res2 = run_digest(
+        cfg,
+        dry_run=False,
+        date_from=date(2026, 7, 27),
+        date_to=date(2026, 8, 2),
+        rows=[],
+        targets=targets,
+        slack_client=slack2,  # type: ignore[arg-type]
+    )
+    assert res2.posted is True
+    assert [c["channel"] for c in slack2.checked] == ["CteamB"]
+    assert [p["channel"] for p in slack2.posted] == ["CteamB"]
+    state_after_run2 = DeliveryState(state_file)
+    assert state_after_run2.is_sent(key_a) is True
+    assert state_after_run2.is_sent(key_b) is True
+
+
+def test_run_digest_both_down_skips_outage_via_state_file(tmp_path: Path) -> None:
+    state_file = tmp_path / "sent.json"
+    digest_state_key = "slack:rootcoz-digest:2026-07-27:2026-08-02:network:Cnetwork"
+    DeliveryState(state_file).mark_sent(digest_state_key)
+
+    cfg = AppConfig(
+        digest=DigestConfig(state_file=str(state_file)),
+        jenkins=JenkinsConfig(
+            url="https://jenkins.example",
+            user="u",
+            token="t",
+            miss_check=JenkinsMissCheckConfig(enabled=True, fallback_when_rootcoz_down=True),
+        ),
+    )
+    fake_slack = _DedupFakeSlack()
+
+    res = run_digest(
+        cfg,
+        dry_run=False,
+        date_from=date(2026, 7, 27),
+        date_to=date(2026, 8, 2),
+        targets=[_slack_target("network")],
+        usergroup_resolver=StaticUsergroupResolver({"network-qe": "S42"}),
+        rootcoz_client=_FailingRootcoz(),  # type: ignore[arg-type]
+        jenkins_client=_FailingJenkins(),  # type: ignore[arg-type]
+        slack_client=fake_slack,  # type: ignore[arg-type]
+    )
+
+    assert res.posted is False
+    assert fake_slack.checked == []
+    assert fake_slack.posted == []
+
+
+@pytest.mark.parametrize(
+    ("window_from", "window_to", "expected_oldest_date"),
+    [
+        # Past week (today > window.date_to): starts at window.date_to (00:00 UTC).
+        (date(2026, 7, 20), date(2026, 7, 26), date(2026, 7, 26)),
+        # Mid-week (window.date_from < today < window.date_to): min(date_from, today) == date_from.
+        (date(2026, 7, 27), date(2026, 8, 2), date(2026, 7, 27)),
+        # Final day of window (today == window.date_to): min(date_from, today) == date_from.
+        (date(2026, 7, 24), date(2026, 7, 30), date(2026, 7, 24)),
+        # Future window (today < window.date_from): clamped to today.
+        (date(2099, 1, 1), date(2099, 1, 7), date(2026, 7, 30)),
+    ],
+)
+def test_run_digest_passes_narrowed_oldest_to_already_posted(
+    monkeypatch: pytest.MonkeyPatch,
+    window_from: date,
+    window_to: date,
+    expected_oldest_date: date,
+) -> None:
+    class _FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> Self:
+            return cls(2026, 7, 30, 12, 0, tzinfo=tz or UTC)
+
+    monkeypatch.setattr(service_module, "datetime", _FixedDatetime)
+    fake_slack = _DedupFakeSlack()
+    run_digest(
+        AppConfig(),
+        dry_run=False,
+        date_from=window_from,
+        date_to=window_to,
+        rows=[],
+        targets=[_slack_target("network")],
+        usergroup_resolver=StaticUsergroupResolver({"network-qe": "S42"}),
+        slack_client=fake_slack,  # type: ignore[arg-type]
+    )
+
+    assert len(fake_slack.checked) == 1
+    expected_ts = datetime(
+        expected_oldest_date.year,
+        expected_oldest_date.month,
+        expected_oldest_date.day,
+        tzinfo=UTC,
+    ).timestamp()
+    assert fake_slack.checked[0]["oldest"] == expected_ts
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected_context", "expected_posted"),
+    [
+        ("slack_post", "slack post", True),
+        ("slack_backfill", "slack backfill", False),
+        ("email_send", "email send", True),
+    ],
+)
+def test_run_digest_mark_sent_oserror_logs_without_raising_delivery_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    scenario: str,
+    expected_context: str,
+    expected_posted: bool,
+) -> None:
+    state_file = tmp_path / "sent.json"
+
+    def _fail_mark_sent(self: DeliveryState, key: str) -> None:
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(DeliveryState, "mark_sent", _fail_mark_sent)
+
+    expected_dedup = "rootcoz-digest:2026-07-27:2026-08-02:network"
+    already_ids = {("Cnetwork", expected_dedup)} if scenario == "slack_backfill" else set()
+    fake_slack = _DedupFakeSlack(already_posted_ids=already_ids)
+    fake_email = _FakeEmail()
+
+    if scenario == "email_send":
+        cfg = AppConfig(
+            digest=DigestConfig(state_file=str(state_file)),
+            email=EmailConfig(enabled=True),
+        )
+        targets = [Target(team="network", email=EmailTargetConfig(recipients=["net@example.com"]))]
+    else:
+        cfg = AppConfig(digest=DigestConfig(state_file=str(state_file)))
+        targets = [_slack_target("network")]
+
+    with caplog.at_level(logging.ERROR, logger="rootcoz_slack_digest.service"):
+        result = run_digest(
+            cfg,
+            dry_run=False,
+            date_from=date(2026, 7, 27),
+            date_to=date(2026, 8, 2),
+            rows=[],
+            targets=targets,
+            usergroup_resolver=StaticUsergroupResolver({"network-qe": "S42"}),
+            slack_client=fake_slack,  # type: ignore[arg-type]
+            email_client=fake_email,  # type: ignore[arg-type]
+        )
+
+    assert result.posted is expected_posted
+    messages = [rec.getMessage() for rec in caplog.records]
+    assert any(f"Failed to persist delivery state ({expected_context})" in msg for msg in messages)
+    assert not any("Failed to post digest" in msg for msg in messages)
+    assert not any("Failed to send digest email" in msg for msg in messages)

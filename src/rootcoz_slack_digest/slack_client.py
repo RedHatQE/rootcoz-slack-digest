@@ -90,20 +90,18 @@ class SlackClient:
             raise ValueError(msg)
         if dedup_id in self._posted_ids.get(channel, set()):
             return True
-        max_pages = 10
+        max_pages = 50
         cache_key = (channel, oldest)
         if cache_key in self._history_cache:
             seen, truncated = self._history_cache[cache_key]
             if dedup_id in seen:
                 return True
             if truncated:
-                logger.warning(
-                    "Reached Slack history scan cap (%d pages) for channel %s; "
-                    "duplicate check for %s may be incomplete",
-                    max_pages,
-                    channel,
-                    dedup_id,
+                msg = (
+                    f"Slack history scan for channel {channel} reached {max_pages}-page cap "
+                    f"without finding {dedup_id}; refusing to post to prevent duplicate"
                 )
+                raise RuntimeError(msg)
             return False
         api_url = f"{self._config.api_base_url.rstrip('/')}/conversations.history"
         headers = {"Authorization": f"Bearer {token}"}
@@ -150,13 +148,11 @@ class SlackClient:
             cursor = next_cursor
         self._history_cache[cache_key] = (seen, truncated)
         if truncated and dedup_id not in seen:
-            logger.warning(
-                "Reached Slack history scan cap (%d pages) for channel %s; "
-                "duplicate check for %s may be incomplete",
-                max_pages,
-                channel,
-                dedup_id,
+            msg = (
+                f"Slack history scan for channel {channel} reached {max_pages}-page cap "
+                f"without finding {dedup_id}; refusing to post to prevent duplicate"
             )
+            raise RuntimeError(msg)
         return dedup_id in seen
 
     def _post_chat(

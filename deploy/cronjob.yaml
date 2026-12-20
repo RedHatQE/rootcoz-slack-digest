@@ -6,15 +6,14 @@ metadata:
   labels:
     app: rootcoz-slack-digest
 spec:
-  # Must match [schedule].cron in config / ConfigMap
-  schedule: "0 10 * * 0"
-  timeZone: "Asia/Jerusalem"
+  # UTC — must match [schedule].cron in config / ConfigMap
+  schedule: "0 13 * * 0"
   concurrencyPolicy: Forbid
   successfulJobsHistoryLimit: 3
   failedJobsHistoryLimit: 3
   jobTemplate:
     spec:
-      backoffLimit: 0
+      backoffLimit: 1
       template:
         metadata:
           labels:
@@ -36,6 +35,8 @@ spec:
               env:
                 - name: DIGEST_REPO_REF
                   value: main
+                - name: DIGEST_STATE_FILE
+                  value: /state/sent.json
                 - name: ROOTCOZ_URL
                   valueFrom:
                     configMapKeyRef:
@@ -70,6 +71,9 @@ spec:
                 - name: config
                   mountPath: /config
                   readOnly: true
+                - name: state
+                  mountPath: /state
+                  readOnly: false
               resources:
                 requests:
                   cpu: 50m
@@ -80,3 +84,6 @@ spec:
             - name: config
               configMap:
                 name: rootcoz-slack-digest-config
+            - name: state
+              persistentVolumeClaim:
+                claimName: rootcoz-slack-digest-state

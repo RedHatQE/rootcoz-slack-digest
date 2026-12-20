@@ -549,6 +549,10 @@ class FakeSlackServer(_BaseFakeHTTPServer):
         with self._lock:
             return list(self._chat_posts)
 
+    def clear_chat_posts(self) -> None:
+        with self._lock:
+            self._chat_posts.clear()
+
 
 # ---------------------------------------------------------------------------
 # Minimal stdlib SMTP capture server (Python 3.12+ safe — no smtpd)

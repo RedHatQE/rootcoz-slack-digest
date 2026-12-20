@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -379,3 +380,65 @@ def test_per_team_slack_error_isolation(
     assert post["channel"] == "C_BETA"
     assert post["blocks"][0]["block_id"] == f"rootcoz-digest:{e2e.WEEK_FROM}:{e2e.WEEK_TO}:beta"
     assert "gating-beta-ok" in e2e.blocks_text_blob(post["blocks"])
+
+
+def test_state_file_persists_deliveries_and_fills_gaps_after_failure(
+    tmp_path: Path,
+    fake_rootcoz: FakeRootcozServer,
+    fake_slack: FakeSlackServer,
+    e2e: E2EHelpers,
+) -> None:
+    """PVC state file persists deliveries across CLI runs and fills gaps without Slack history."""
+    fake_rootcoz.jobs = [
+        e2e.make_rootcoz_job(
+            job_id="a-1",
+            job_name="gating-alpha-pvc",
+            team="alpha",
+            failure_count=2,
+            reviewed_count=0,
+        ),
+        e2e.make_rootcoz_job(
+            job_id="b-1",
+            job_name="gating-beta-pvc",
+            team="beta",
+            failure_count=1,
+            reviewed_count=0,
+        ),
+    ]
+    state_file = tmp_path / "sent.json"
+    cfg = e2e.write_config(tmp_path, slack_api_base_url=fake_slack.api_base_url)
+    env = e2e.build_env(
+        rootcoz=fake_rootcoz,
+        targets=e2e.default_two_team_targets(include_email=False),
+    )
+    env["DIGEST_STATE_FILE"] = str(state_file)
+    cli_args = ["run", "--config", str(cfg), "--from", e2e.WEEK_FROM, "--to", e2e.WEEK_TO]
+
+    alpha_key = f"slack:rootcoz-digest:{e2e.WEEK_FROM}:{e2e.WEEK_TO}:alpha:C_ALPHA"
+    beta_key = f"slack:rootcoz-digest:{e2e.WEEK_FROM}:{e2e.WEEK_TO}:beta:C_BETA"
+
+    # Run 1: fail C_BETA → exits non-zero, C_ALPHA posted and recorded in state_file only.
+    fake_slack.fail_post_channels["C_BETA"] = "channel_not_found"
+    run1 = e2e.run_cli(cli_args, env=env, cwd=tmp_path)
+    assert run1.returncode != 0
+    assert "channel_not_found" in run1.stderr
+    assert [p["channel"] for p in fake_slack.chat_posts] == ["C_ALPHA"]
+    assert state_file.exists()
+    state1 = json.loads(state_file.read_text(encoding="utf-8"))
+    assert state1["version"] == 1
+    assert set(state1["sent"]) == {alpha_key}
+
+    # Run 2: clear error AND wipe Slack history so only Layer 1 state_file can skip alpha.
+    fake_slack.fail_post_channels.clear()
+    fake_slack.clear_chat_posts()
+    run2 = e2e.run_cli(cli_args, env=env, cwd=tmp_path)
+    assert run2.returncode == 0, run2.stderr
+    assert [p["channel"] for p in fake_slack.chat_posts] == ["C_BETA"]
+    state2 = json.loads(state_file.read_text(encoding="utf-8"))
+    assert set(state2["sent"]) == {alpha_key, beta_key}
+
+    # Run 3: re-run posts nothing and reports all targets already posted/skipped.
+    run3 = e2e.run_cli(cli_args, env=env, cwd=tmp_path)
+    assert run3.returncode == 0, run3.stderr
+    assert [p["channel"] for p in fake_slack.chat_posts] == ["C_BETA"]
+    assert "Nothing posted (all targets already posted or skipped)." in run3.stdout

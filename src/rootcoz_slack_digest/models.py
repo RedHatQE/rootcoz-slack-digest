@@ -107,7 +107,7 @@ class ScheduleConfig(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
-    cron: str = "0 7 * * 0"
+    cron: str = "0 13 * * 0"
     timezone: str = "UTC"
     # sunday → last complete Sun–Sat; monday → last complete Mon–Sun.
     week_start: str = "sunday"
@@ -134,6 +134,8 @@ class DigestConfig(BaseModel):
     # Client-side filter: only include jobs whose tags contain at least one value.
     # Empty = no filter (all jobs).
     include_tags: list[str] = Field(default_factory=list)
+    # Optional JSON file (or DIGEST_STATE_FILE env) to track sent digests per (week, team).
+    state_file: str = ""
 
     @field_validator("columns", mode="before")
     @classmethod
