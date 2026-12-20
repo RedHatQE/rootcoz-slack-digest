@@ -485,6 +485,15 @@ class _SlackHandler(_BaseFakeHTTPHandler):
             usergroups = [{"id": gid, "handle": handle} for handle, gid in state.usergroups.items()]
             _send_json(self, 200, {"ok": True, "usergroups": usergroups})
             return
+        if req.path == "/api/conversations.history":
+            channel = (req.query.get("channel") or [""])[0]
+            messages = [
+                {"blocks": post["blocks"], "text": post.get("text", "")}
+                for post in state.chat_posts
+                if post.get("channel") == channel and isinstance(post.get("blocks"), list)
+            ]
+            _send_json(self, 200, {"ok": True, "messages": messages})
+            return
         _send_json(self, 404, {"ok": False, "error": "unknown_method"})
 
     def do_POST(self) -> None:
@@ -497,6 +506,12 @@ class _SlackHandler(_BaseFakeHTTPHandler):
             _send_json(self, 401, {"ok": False, "error": "invalid_auth"})
             return
         if req.path == "/api/chat.postMessage":
+            channel = body.get("channel") if isinstance(body, dict) else None
+            if isinstance(channel, str) and channel in state.fail_post_channels:
+                _send_json(self, 200, {"ok": False, "error": state.fail_post_channels[channel]})
+                return
+            if isinstance(body, dict):
+                state.record_chat_post(body)
             _send_json(self, 200, {"ok": True, "ts": "1700000000.000100"})
             return
         if req.path == "/webhook":
@@ -514,6 +529,8 @@ class FakeSlackServer(_BaseFakeHTTPServer):
             "beta-qe": "S_BETA",
         }
         self.expected_bot_token: str = expected_bot_token
+        self.fail_post_channels: dict[str, str] = {}
+        self._chat_posts: list[dict[str, Any]] = []
         super().__init__(_SlackHandler)
 
     def is_authorized(self, headers: dict[str, str]) -> bool:
@@ -523,16 +540,18 @@ class FakeSlackServer(_BaseFakeHTTPServer):
     def api_base_url(self) -> str:
         return f"{self.base_url}/api"
 
+    def record_chat_post(self, body: dict[str, Any]) -> None:
+        with self._lock:
+            self._chat_posts.append(body)
+
     @property
     def chat_posts(self) -> list[dict[str, Any]]:
-        return [
-            req.json_body
-            for req in self.requests
-            if req.method == "POST"
-            and req.path == "/api/chat.postMessage"
-            and self.is_authorized(req.headers)
-            and isinstance(req.json_body, dict)
-        ]
+        with self._lock:
+            return list(self._chat_posts)
+
+    def clear_chat_posts(self) -> None:
+        with self._lock:
+            self._chat_posts.clear()
 
 
 # ---------------------------------------------------------------------------

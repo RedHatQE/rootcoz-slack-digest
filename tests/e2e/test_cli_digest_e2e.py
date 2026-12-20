@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -159,10 +160,11 @@ def test_all_reviewed_celebration(
     blocks = post["blocks"]
     assert not any(b.get("type") == "table" for b in blocks)
     blob = e2e.blocks_text_blob(blocks)
-    assert "All *2* gating failures for *alpha* have been reviewed!" in blob
+    assert "All *2* gating jobs (*3* failures) for *alpha* have been reviewed!" in blob
     assert "<!subteam^S_ALPHA>" in blob
-    assert "gating-alpha-one" in blob
-    assert "gating-alpha-two" in blob
+    assert "<https://" not in blob
+    assert "gating-alpha-one" not in blob
+    assert "gating-alpha-two" not in blob
 
 
 def test_zero_failures_celebration(
@@ -286,3 +288,157 @@ def test_render_subcommand_outputs_payload_without_delivery(
     assert "gating-beta-render" in proc.stdout
     assert fake_slack.chat_posts == []
     assert smtp_capture.messages == []
+
+
+def test_duplicate_post_protection_skips_second_cli_run(
+    tmp_path: Path,
+    fake_rootcoz: FakeRootcozServer,
+    fake_slack: FakeSlackServer,
+    e2e: E2EHelpers,
+) -> None:
+    """Running CLI twice for the same week posts once per team and skips the second run."""
+    fake_rootcoz.jobs = [
+        e2e.make_rootcoz_job(
+            job_id="a-1",
+            job_name="gating-alpha-shared",
+            team="alpha",
+            failure_count=2,
+            reviewed_count=0,
+        ),
+        e2e.make_rootcoz_job(
+            job_id="b-1",
+            job_name="gating-beta-shared",
+            team="beta",
+            failure_count=1,
+            reviewed_count=0,
+        ),
+    ]
+    targets = [
+        {"team": "alpha", "slack": {"channel": "C_SHARED", "usergroup": "alpha-qe"}},
+        {"team": "beta", "slack": {"channel": "C_SHARED", "usergroup": "beta-qe"}},
+    ]
+    cfg = e2e.write_config(tmp_path, slack_api_base_url=fake_slack.api_base_url)
+    env = e2e.build_env(rootcoz=fake_rootcoz, targets=targets)
+    cli_args = ["run", "--config", str(cfg), "--from", e2e.WEEK_FROM, "--to", e2e.WEEK_TO]
+
+    first = e2e.run_cli(cli_args, env=env, cwd=tmp_path)
+    assert first.returncode == 0, first.stderr
+    assert "Posted digest (2 jobs, 2 targets)." in first.stdout
+    assert len(fake_slack.chat_posts) == 2
+    assert [p["channel"] for p in fake_slack.chat_posts] == ["C_SHARED", "C_SHARED"]
+    assert [p["blocks"][0]["block_id"] for p in fake_slack.chat_posts] == [
+        f"rootcoz-digest:{e2e.WEEK_FROM}:{e2e.WEEK_TO}:alpha",
+        f"rootcoz-digest:{e2e.WEEK_FROM}:{e2e.WEEK_TO}:beta",
+    ]
+
+    second = e2e.run_cli(cli_args, env=env, cwd=tmp_path)
+    assert second.returncode == 0, second.stderr
+    assert "Nothing posted (all targets already posted or skipped)." in second.stdout
+    assert len(fake_slack.chat_posts) == 2
+
+
+def test_per_team_slack_error_isolation(
+    tmp_path: Path,
+    fake_rootcoz: FakeRootcozServer,
+    fake_slack: FakeSlackServer,
+    e2e: E2EHelpers,
+) -> None:
+    """A Slack error on team 1 fails the CLI run but still delivers team 2's digest."""
+    fake_rootcoz.jobs = [
+        e2e.make_rootcoz_job(
+            job_id="a-1",
+            job_name="gating-alpha-fail",
+            team="alpha",
+            failure_count=2,
+            reviewed_count=0,
+        ),
+        e2e.make_rootcoz_job(
+            job_id="b-1",
+            job_name="gating-beta-ok",
+            team="beta",
+            failure_count=3,
+            reviewed_count=1,
+        ),
+    ]
+    fake_slack.fail_post_channels["C_ALPHA"] = "channel_not_found"
+    cfg = e2e.write_config(tmp_path, slack_api_base_url=fake_slack.api_base_url)
+    env = e2e.build_env(
+        rootcoz=fake_rootcoz,
+        targets=e2e.default_two_team_targets(include_email=False),
+    )
+
+    proc = e2e.run_cli(
+        ["run", "--config", str(cfg), "--from", e2e.WEEK_FROM, "--to", e2e.WEEK_TO],
+        env=env,
+        cwd=tmp_path,
+    )
+
+    assert proc.returncode != 0
+    assert "channel_not_found" in proc.stderr
+    assert len(fake_slack.chat_posts) == 1
+    post = fake_slack.chat_posts[0]
+    assert post["channel"] == "C_BETA"
+    assert post["blocks"][0]["block_id"] == f"rootcoz-digest:{e2e.WEEK_FROM}:{e2e.WEEK_TO}:beta"
+    assert "gating-beta-ok" in e2e.blocks_text_blob(post["blocks"])
+
+
+def test_state_file_persists_deliveries_and_fills_gaps_after_failure(
+    tmp_path: Path,
+    fake_rootcoz: FakeRootcozServer,
+    fake_slack: FakeSlackServer,
+    e2e: E2EHelpers,
+) -> None:
+    """PVC state file persists deliveries across CLI runs and fills gaps without Slack history."""
+    fake_rootcoz.jobs = [
+        e2e.make_rootcoz_job(
+            job_id="a-1",
+            job_name="gating-alpha-pvc",
+            team="alpha",
+            failure_count=2,
+            reviewed_count=0,
+        ),
+        e2e.make_rootcoz_job(
+            job_id="b-1",
+            job_name="gating-beta-pvc",
+            team="beta",
+            failure_count=1,
+            reviewed_count=0,
+        ),
+    ]
+    state_file = tmp_path / "sent.json"
+    cfg = e2e.write_config(tmp_path, slack_api_base_url=fake_slack.api_base_url)
+    env = e2e.build_env(
+        rootcoz=fake_rootcoz,
+        targets=e2e.default_two_team_targets(include_email=False),
+    )
+    env["DIGEST_STATE_FILE"] = str(state_file)
+    cli_args = ["run", "--config", str(cfg), "--from", e2e.WEEK_FROM, "--to", e2e.WEEK_TO]
+
+    alpha_key = f"slack:rootcoz-digest:{e2e.WEEK_FROM}:{e2e.WEEK_TO}:alpha:C_ALPHA"
+    beta_key = f"slack:rootcoz-digest:{e2e.WEEK_FROM}:{e2e.WEEK_TO}:beta:C_BETA"
+
+    # Run 1: fail C_BETA → exits non-zero, C_ALPHA posted and recorded in state_file only.
+    fake_slack.fail_post_channels["C_BETA"] = "channel_not_found"
+    run1 = e2e.run_cli(cli_args, env=env, cwd=tmp_path)
+    assert run1.returncode != 0
+    assert "channel_not_found" in run1.stderr
+    assert [p["channel"] for p in fake_slack.chat_posts] == ["C_ALPHA"]
+    assert state_file.exists()
+    state1 = json.loads(state_file.read_text(encoding="utf-8"))
+    assert state1["version"] == 1
+    assert set(state1["sent"]) == {alpha_key}
+
+    # Run 2: clear error AND wipe Slack history so only Layer 1 state_file can skip alpha.
+    fake_slack.fail_post_channels.clear()
+    fake_slack.clear_chat_posts()
+    run2 = e2e.run_cli(cli_args, env=env, cwd=tmp_path)
+    assert run2.returncode == 0, run2.stderr
+    assert [p["channel"] for p in fake_slack.chat_posts] == ["C_BETA"]
+    state2 = json.loads(state_file.read_text(encoding="utf-8"))
+    assert set(state2["sent"]) == {alpha_key, beta_key}
+
+    # Run 3: re-run posts nothing and reports all targets already posted/skipped.
+    run3 = e2e.run_cli(cli_args, env=env, cwd=tmp_path)
+    assert run3.returncode == 0, run3.stderr
+    assert [p["channel"] for p in fake_slack.chat_posts] == ["C_BETA"]
+    assert "Nothing posted (all targets already posted or skipped)." in run3.stdout

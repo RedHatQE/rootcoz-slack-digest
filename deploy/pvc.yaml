@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: rootcoz-slack-digest-state
+  namespace: REPLACE_NAMESPACE
+  labels:
+    app: rootcoz-slack-digest
+spec:
+  accessModes:
+    # ReadWriteOnce works with default StorageClasses, serializes pod mounts across retries, and lets OpenShift restricted-v2 SCC assign fsGroup ownership on block volumes.
+    - ReadWriteOnce
+  # storageClassName: REPLACE_STORAGE_CLASS
+  resources:
+    requests:
+      storage: 100Mi

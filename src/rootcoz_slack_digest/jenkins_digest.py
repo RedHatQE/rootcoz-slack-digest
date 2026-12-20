@@ -297,6 +297,7 @@ def build_jenkins_fallback_targets(
                 mention=mention,
                 team=target.team,
                 total_jobs="0",
+                total_failures="0",
                 lanes=tier_display,
                 excluded_versions=excl_display,
             )

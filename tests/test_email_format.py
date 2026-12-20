@@ -37,23 +37,37 @@ def test_format_celebration_html_zero_and_all_reviewed() -> None:
     zero = format_celebration_html(window=window, team="network", total_jobs=0, tiers=["gating"])
     assert "Zero" in zero
     assert "network" in zero
+    assert "href=" not in zero
     reviewed = format_celebration_html(
-        window=window, team="network", total_jobs=5, tiers=["gating"]
+        window=window,
+        team="network",
+        total_jobs=5,
+        total_failures=12,
+        tiers=["gating"],
     )
-    assert "All" in reviewed
-    assert "5" in reviewed
+    assert "All <strong>5</strong> gating jobs (<strong>12</strong> failures)" in reviewed
+    assert "network" in reviewed
+    assert "href=" not in reviewed
 
 
-def test_format_celebration_html_includes_job_links() -> None:
+def test_format_celebration_html_summarizes_counts_without_job_links() -> None:
     window = WeekWindow(date_from=date(2026, 7, 27), date_to=date(2026, 8, 2))
     jobs = [
         JobRow(
             job_id="j1",
             job_name="tier2-network",
+            failure_count=4,
+            reviewed_count=4,
             rootcoz_url="https://rootcoz.example/results/j1",
             bundle="v4.22.6.rhel9-9",
         ),
-        JobRow(job_id="j2", job_name="no-link-job", bundle="v4.23.0.rhel9-9"),
+        JobRow(
+            job_id="j2",
+            job_name="no-link-job",
+            failure_count=3,
+            reviewed_count=3,
+            bundle="v4.23.0.rhel9-9",
+        ),
     ]
     html = format_celebration_html(
         window=window,
@@ -62,30 +76,9 @@ def test_format_celebration_html_includes_job_links() -> None:
         tiers=["gating"],
         jobs=jobs,
     )
-    assert 'href="https://rootcoz.example/results/j1"' in html
-    assert "tier2-network" in html
-    assert "[v4.22.6.rhel9-9]" in html
-    assert "<li>no-link-job [v4.23.0.rhel9-9]</li>" in html
-
-
-def test_format_celebration_html_truncates_links() -> None:
-    window = WeekWindow(date_from=date(2026, 7, 27), date_to=date(2026, 8, 2))
-    jobs = [
-        JobRow(
-            job_id=f"j{i}",
-            job_name=f"job-{i}",
-            rootcoz_url=f"https://rootcoz.example/results/j{i}",
-        )
-        for i in range(25)
-    ]
-    html = format_celebration_html(
-        window=window,
-        team="network",
-        total_jobs=25,
-        tiers=["gating"],
-        jobs=jobs,
-    )
-    assert "+5 more reviewed jobs" in html
-    assert "job-0" in html
-    assert "job-19" in html
-    assert "job-20" not in html
+    assert "All <strong>2</strong> gating jobs (<strong>7</strong> failures)" in html
+    assert "href=" not in html
+    assert "https://rootcoz.example/results/j1" not in html
+    assert "tier2-network" not in html
+    assert "no-link-job" not in html
+    assert "<ul>" not in html

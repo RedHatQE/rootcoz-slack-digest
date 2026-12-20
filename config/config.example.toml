@@ -6,8 +6,8 @@
 # Keep deploy/cronjob.yaml spec.schedule in sync with this value.
 # Note: schedule.cron is a sync marker for deploy/cronjob.yaml; timezone is unused.
 # week_start: sunday → last complete Sun–Sat; monday → last complete Mon–Sun.
-cron = "0 10 * * 0"
-timezone = "Asia/Jerusalem"
+cron = "0 13 * * 0"
+timezone = "UTC"
 week_start = "sunday"
 
 [digest]
@@ -34,6 +34,7 @@ exclude_versions = ["4.99", "5.99"]
 # Only include jobs whose tags contain at least one of these values.
 # Empty = no filter. Example: filter by trigger source.
 include_tags = []
+# state_file = ""  # Optional JSON file (or DIGEST_STATE_FILE env) on a PVC to track sent digests per (week, team)
 
 [message]
 format = "blocks" # blocks | mrkdwn | plain
@@ -50,11 +51,9 @@ omitted_template = "_+{omitted} more jobs not shown (raise digest.max_rows)._"
 # table_code_fence only applies to plain format; blocks/mrkdwn use grouped-by-tier links.
 table_code_fence = true
 # Celebration when a target has no open failures. Placeholders:
-# {week_label}, {excluded_versions}, {mention_suffix}, {mention}, {team}, {total_jobs}, {lanes}
-# celebration_reviewed_template = "🎉 *rootcoz {lanes} weekly digest* — {week_label}{excluded_versions}{mention_suffix}\n\n✅ All *{total_jobs}* {lanes} failures for *{team}* have been reviewed! 👏"
+# {week_label}, {excluded_versions}, {mention_suffix}, {mention}, {team}, {total_jobs}, {total_failures}, {lanes}
+# celebration_reviewed_template = "🎉 *rootcoz {lanes} weekly digest* — {week_label}{excluded_versions}{mention_suffix}\n\n✅ All *{total_jobs}* {lanes} jobs (*{total_failures}* failures) for *{team}* have been reviewed! 👏"
 # celebration_no_failures_template = "🎉 *rootcoz {lanes} weekly digest* — {week_label}{excluded_versions}{mention_suffix}\n\n✅ Zero {lanes} failures for *{team}* this week! 🚀"
-# celebration_max_links = 20
-# celebration_more_template = "_+{remaining} more reviewed jobs_"
 # empty_template / empty_template_plain for zero-row digests
 # Email subject. Placeholders: {lanes}, {week_label}, {team}
 # email_subject_template = "rootcoz {lanes} weekly digest — {week_label} — {team}"

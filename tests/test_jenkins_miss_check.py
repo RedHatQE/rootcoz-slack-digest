@@ -1059,6 +1059,38 @@ def test_jenkins_fallback_all_excluded_celebrates_with_excl_header() -> None:
     assert "job-499-gating" not in blob
 
 
+def test_jenkins_fallback_celebration_supports_total_failures_placeholder() -> None:
+    """Fallback zero-failures template supports {total_failures} ('0')."""
+    from rootcoz_slack_digest.jenkins_digest import build_jenkins_fallback_targets
+    from rootcoz_slack_digest.models import MessageConfig
+    from rootcoz_slack_digest.week import week_from_dates
+
+    cfg = AppConfig(
+        message=MessageConfig(
+            celebration_no_failures_template=(
+                "Clean week for {team}: {total_jobs} jobs / {total_failures} failures"
+            )
+        ),
+        jenkins=JenkinsConfig(
+            url="https://jenkins.example",
+            user="u",
+            token="t",
+            miss_check=JenkinsMissCheckConfig(enabled=True, scopes=["gating"]),
+        ),
+    )
+    targets = [Target(team="virt-node", slack=SlackTargetConfig(channel="C1"))]
+    results, all_rows = build_jenkins_fallback_targets(
+        cfg=cfg,
+        window=week_from_dates(date(2026, 7, 27), date(2026, 8, 2)),
+        targets=targets,
+        builds=[],
+        resolver=None,
+    )
+    assert results[0].rows == []
+    assert all_rows == []
+    assert "Clean week for virt-node: 0 jobs / 0 failures" in str(results[0].payload)
+
+
 def test_jenkins_client_extracts_job_metadata_version_for_filter_rows() -> None:
     """JenkinsClient extracts JOB_METADATA.version across default, override, and blank override."""
     import json

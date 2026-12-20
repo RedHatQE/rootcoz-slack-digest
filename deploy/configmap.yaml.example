@@ -9,7 +9,7 @@ data:
   config.toml: |
     [schedule]
     # Default week window: last complete Sun–Sat in UTC (week_start = "monday" → Mon–Sun).
-    cron = "0 10 * * 0"
+    cron = "0 13 * * 0"
     timezone = "UTC"
     week_start = "sunday"
 

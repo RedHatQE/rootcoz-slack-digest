@@ -60,7 +60,7 @@ TOML sections: `schedule`, `digest`, `message`, `slack`, `rootcoz`, `email`, `je
 [schedule]
 # Sync marker only — OpenShift CronJob spec.schedule is what triggers runs.
 # Default week window is last complete Sun–Sat UTC; set week_start = "monday" for Mon–Sun.
-cron = "0 10 * * 0"
+cron = "0 13 * * 0"
 
 [digest]
 columns = ["job_name", "bundle", "reviewed", "rootcoz"]
@@ -100,21 +100,49 @@ server-side plus client-side `failure_count > 0` filtering as defense-in-depth; 
 `SUCCESS` jobs recorded in rootcoz are excluded from digest tables and celebration counts).
 When a team has zero unreviewed failures, a **celebration** message is posted instead:
 - **Zero failures this week** — no failed rootcoz jobs (`failure_count > 0`) for that team
-- **All N failures reviewed** — failed rootcoz jobs existed and all were reviewed
+- **All failures reviewed** — failed rootcoz jobs existed and all were reviewed;
+  `celebration_reviewed_template` summarizes totals via `{total_jobs}` and
+  `{total_failures}` (no per-job links)
 Celebration templates (`celebration_no_failures_template`,
 `celebration_reviewed_template`) are configurable under `[message]`.
 Team strings must exactly match rootcoz job metadata.
 If jobs exist but no team matches any `TARGETS` entry, the run fails with an error (likely a team name mismatch in config).
 Dry-run prints `(no matching targets to render)` when nothing matches.
 Multi-target Slack routing requires `slack.mode = "bot"`; webhook mode supports at most one `TARGETS` entry with Slack.
+Slack posting is isolated per team: if one channel fails, the error is logged
+and remaining teams still receive their digest (the run then exits non-zero).
+Duplicate-post protection is two-layered:
+- **Layer 1 (PVC state file):** optional `digest.state_file` /
+  `DIGEST_STATE_FILE` (mounted at `/state/sent.json` via `deploy/pvc.yaml`)
+  atomically records each delivered `(week, team, target)` for **both Slack
+  (all formats) and email**. A corrupt state file fails closed (the run errors)
+  rather than silently double-posting.
+- **Layer 2 (Slack `block_id` + `conversations.history`):** in bot mode with
+  `message.format = "blocks"`, the digest's first block is tagged with a
+  deterministic `block_id` per `(week, team)` (a separate `rootcoz-outage`
+  prefix is used for both-down notices, so they never block a recovery re-run
+  of the real digest) and `conversations.history` is scanned since
+  `window.date_to` (00:00 UTC) up to 50 pages (~10,000 messages). If the
+  50-page cap is reached without finding the digest, the check **fails closed**
+  (raises an error rather than blindly double-posting); `missing_scope` /
+  `not_in_channel` (bot lacks `channels:history`/`groups:history`) only logs a
+  warning. `mrkdwn`/`plain` payloads and webhook mode have no `block_id` dedup.
 
-Requires Slack bot scopes: `chat:write`, `usergroups:read`.
+Requires Slack bot scopes: `chat:write`, `usergroups:read`,
+`channels:history`, `groups:history` (history scopes power duplicate-post
+detection in public/private channels).
 
 ## Deploy (OpenShift)
 
 Manifests under `deploy/` target namespace `REPLACE_NAMESPACE`.
 The CronJob installs the package from the **public** GitHub repo via
-`git+https` (no `GITHUB_TOKEN` required).
+`git+https` (no `GITHUB_TOKEN` required). `deploy/pvc.yaml` provisions the
+`rootcoz-slack-digest-state` PVC (100Mi), mounted at `/state` with
+`DIGEST_STATE_FILE=/state/sent.json` for duplicate-post protection.
+`deploy/cronjob.yaml` runs on UTC (`0 13 * * 0`) with `restartPolicy: Never`
+and `backoffLimit: 1`, so a replacement pod after a crash/eviction
+automatically skips already-delivered teams (via the PVC state file + Slack
+dedup) and sends only the missing gaps, without duplicates.
 
 | Source | Keys |
 |--------|------|
@@ -134,7 +162,7 @@ The CronJob installs the package from the **public** GitHub repo via
 ```
 
 1. Create Secret `rootcoz-slack-digest-credentials`
-2. Apply ConfigMap + CronJob — set CronJob `spec.schedule` to match
+2. Apply ConfigMap + PVC + CronJob — set CronJob `spec.schedule` to match
    `[schedule].cron` in the ConfigMap (the TOML value is a sync marker only;
    the CronJob schedule is what actually triggers runs)
 3. Manual test: `oc create job --from=cronjob/rootcoz-slack-digest manual-$(date +%s) -n REPLACE_NAMESPACE`
@@ -148,7 +176,8 @@ Secret for credentials; apply ConfigMap + CronJob separately from prod.
 
 ```bash
 # Fill examples locally (not committed), then:
-oc apply -f deploy/configmap.yaml -f deploy/cronjob.yaml -n REPLACE_NAMESPACE
+# configmap.yaml is your filled local copy of deploy/configmap.yaml.example
+oc apply -f deploy/configmap.yaml -f deploy/pvc.yaml -f deploy/cronjob.yaml -n REPLACE_NAMESPACE
 oc create job --from=cronjob/rootcoz-slack-digest staging-$(date +%s) -n REPLACE_NAMESPACE
 ```
 

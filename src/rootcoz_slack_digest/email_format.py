@@ -86,6 +86,7 @@ def format_celebration_html(
     window: WeekWindow,
     team: str,
     total_jobs: int,
+    total_failures: int | None = None,
     tiers: list[str] | None = None,
     jobs: list[JobRow] | None = None,
     message: MessageConfig | None = None,
@@ -94,9 +95,15 @@ def format_celebration_html(
     msg = message or MessageConfig()
     tier_display = ", ".join(html.escape(t) for t in tiers) if tiers else "all"
     team_html = html.escape(team)
+    failures = (
+        total_failures
+        if total_failures is not None
+        else (sum(j.failure_count for j in jobs) if jobs else 0)
+    )
     if total_jobs > 0:
         body = msg.email_celebration_reviewed_template.format(
             total_jobs=total_jobs,
+            total_failures=failures,
             lanes=tier_display,
             team=team_html,
         )
@@ -110,22 +117,6 @@ def format_celebration_html(
         "<html><body style='font-family: Arial, sans-serif;'>",
         f"<h2>🎉 {html.escape(msg.email_body_title)} — {html.escape(window.label)}</h2>",
         f"<p>✅ {body}</p>",
+        "</body></html>",
     ]
-    max_links = msg.celebration_max_links
-    if total_jobs > 0 and jobs:
-        items: list[str] = []
-        for job in jobs[:max_links]:
-            bundle_html = f" [{html.escape(job.bundle)}]" if job.bundle else ""
-            href = _safe_href(job.rootcoz_url)
-            if href:
-                items.append(
-                    f'<li><a href="{href}">{html.escape(job.job_name)}</a>{bundle_html}</li>'
-                )
-            else:
-                items.append(f"<li>{html.escape(job.job_name)}{bundle_html}</li>")
-        parts.append("<ul>" + "".join(items) + "</ul>")
-        if len(jobs) > max_links:
-            remaining = len(jobs) - max_links
-            parts.append(f"<p><em>+{remaining} more reviewed jobs</em></p>")
-    parts.append("</body></html>")
     return "\n".join(parts)

@@ -107,7 +107,7 @@ class ScheduleConfig(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
-    cron: str = "0 7 * * 0"
+    cron: str = "0 13 * * 0"
     timezone: str = "UTC"
     # sunday → last complete Sun–Sat; monday → last complete Mon–Sun.
     week_start: str = "sunday"
@@ -134,6 +134,8 @@ class DigestConfig(BaseModel):
     # Client-side filter: only include jobs whose tags contain at least one value.
     # Empty = no filter (all jobs).
     include_tags: list[str] = Field(default_factory=list)
+    # Optional JSON file (or DIGEST_STATE_FILE env) to track sent digests per (week, team).
+    state_file: str = ""
 
     @field_validator("columns", mode="before")
     @classmethod
@@ -166,20 +168,20 @@ class MessageConfig(BaseModel):
     table_code_fence: bool = True
     celebration_reviewed_template: str = (
         "🎉 *rootcoz {lanes} weekly digest* — {week_label}{excluded_versions}{mention_suffix}\n\n"
-        "✅ All *{total_jobs}* {lanes} failures for *{team}* have been reviewed! 👏"
+        "✅ All *{total_jobs}* {lanes} jobs (*{total_failures}* failures) "
+        "for *{team}* have been reviewed! 👏"
     )
     celebration_no_failures_template: str = (
         "🎉 *rootcoz {lanes} weekly digest* — {week_label}{excluded_versions}{mention_suffix}\n\n"
         "✅ Zero {lanes} failures for *{team}* this week! 🚀"
     )
-    celebration_max_links: int = 20
-    celebration_more_template: str = "_+{remaining} more reviewed jobs_"
     empty_template: str = "_No completed jobs with failures in this window._"
     empty_template_plain: str = "No completed jobs with failures in this window."
     email_subject_template: str = "rootcoz {lanes} weekly digest — {week_label} — {team}"
     email_body_title: str = "rootcoz weekly digest"
     email_celebration_reviewed_template: str = (
-        "All <strong>{total_jobs}</strong> {lanes} failures for "
+        "All <strong>{total_jobs}</strong> {lanes} jobs "
+        "(<strong>{total_failures}</strong> failures) for "
         "<strong>{team}</strong> have been reviewed! 👏"
     )
     email_celebration_no_failures_template: str = (
